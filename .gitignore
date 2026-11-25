@@ -17,3 +17,6 @@ uploads/
 # Local sample files
 sample.*
 fake.*
+
+# ChromaDB persistent storage
+chroma_data/
