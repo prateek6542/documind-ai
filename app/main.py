@@ -1,15 +1,19 @@
 
-import zipfile
+import logging
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
+import zipfile
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 
-from app.services.document_processor import (
-    DocumentProcessingError,
-    process_document,
-)
+from app.services.document_processor import DocumentProcessingError
+from app.services.document_storage import document_storage_service
+from app.services.indexing import indexing_service
+
+
+logger = logging.getLogger(__name__)
+
 
 app = FastAPI(
     title="DocuMind AI",
@@ -17,8 +21,9 @@ app = FastAPI(
     version="0.1.0",
 )
 
-# Upload configuration
-UPLOAD_DIR = Path("uploads")
+# Temporary upload directory.
+# Permanent documents are stored separately in uploads/.
+UPLOAD_DIR = Path("uploads/temp")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
@@ -28,9 +33,7 @@ CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
 def validate_file_content(file_path: Path, extension: str):
-    """
-    Validate the actual content of an uploaded file.
-    """
+    """Validate the actual content of an uploaded file."""
 
     if extension == ".pdf":
         with file_path.open("rb") as uploaded_file:
@@ -55,7 +58,6 @@ def validate_file_content(file_path: Path, extension: str):
                         "Invalid DOCX file. Word document structure is missing."
                     )
 
-                # Check archive integrity
                 corrupted_file = document.testzip()
 
                 if corrupted_file:
@@ -69,7 +71,6 @@ def validate_file_content(file_path: Path, extension: str):
             ) from error
 
     elif extension == ".txt":
-
         try:
             file_path.read_text(encoding="utf-8-sig")
 
@@ -77,6 +78,85 @@ def validate_file_content(file_path: Path, extension: str):
             raise DocumentProcessingError(
                 "Invalid TXT file. Please upload a UTF-8 encoded text file."
             ) from error
+
+
+
+def cleanup_stored_document(document_id: str | None) -> None:
+    """
+    Clean up document vectors, metadata and physical file
+    when upload or indexing fails.
+
+    Preserve the document record if vector cleanup fails,
+    so that the remaining data can be investigated.
+    """
+
+    if document_id is None:
+        return
+
+    try:
+        indexing_service.vector_store.delete_document(document_id)
+
+    except Exception:
+        logger.exception(
+            "Failed to clean up ChromaDB vectors for document %s",
+            document_id,
+        )
+
+        try:
+            document_storage_service.update_document_status(
+                document_id,
+                "failed",
+            )
+        except Exception:
+            logger.exception(
+                "Failed to mark document %s as failed",
+                document_id,
+            )
+
+        return
+
+    try:
+        document_storage_service.delete_document(document_id)
+
+    except Exception:
+        logger.exception(
+            "Failed to clean up stored document %s",
+            document_id,
+        )
+
+        try:
+            document_storage_service.update_document_status(
+                document_id,
+                "failed",
+            )
+        except Exception:
+            logger.exception(
+                "Failed to mark document %s as failed",
+                document_id,
+            )
+
+
+
+def public_document_metadata(document: dict) -> dict:
+    """
+    Return only safe document metadata.
+    Do not expose internal storage paths or stored filenames.
+    """
+
+    allowed_fields = {
+        "document_id",
+        "filename",
+        "file_type",
+        "file_size",
+        "status",
+        "created_at",
+    }
+
+    return {
+        key: value
+        for key, value in document.items()
+        if key in allowed_fields
+    }
 
 
 @app.get("/")
@@ -89,9 +169,119 @@ def health_check():
     return {"status": "healthy"}
 
 
-@app.post("/documents/upload")
-async def upload_document(file: Annotated[UploadFile, File(...)]):
+@app.get("/documents")
+def list_documents():
+    """Return metadata for all uploaded documents."""
 
+    documents = document_storage_service.list_documents()
+
+    return {
+        "total_documents": len(documents),
+        "documents": [
+            public_document_metadata(document)
+            for document in documents
+        ],
+    }
+
+
+@app.get("/documents/{document_id}")
+def get_document(document_id: str):
+    """Return metadata for one document."""
+
+    document = document_storage_service.get_document(
+        document_id
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found.",
+        )
+
+    return public_document_metadata(document)
+
+
+
+@app.delete("/documents/{document_id}")
+def delete_document(document_id: str):
+    """Delete a document, its vectors, metadata and physical file."""
+
+    document = document_storage_service.get_document(document_id)
+
+    if document is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found.",
+        )
+
+    # Step 1: Delete vectors from ChromaDB.
+    try:
+        indexing_service.vector_store.delete_document(document_id)
+
+    except Exception as error:
+        logger.exception(
+            "Failed to delete ChromaDB vectors for document %s",
+            document_id,
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not delete document vectors.",
+        ) from error
+
+    # Step 2: Delete metadata and physical file.
+    try:
+        deleted = document_storage_service.delete_document(document_id)
+
+        if not deleted:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found.",
+            )
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        logger.exception(
+            "Failed to delete document metadata for %s",
+            document_id,
+        )
+
+        # Vectors are already deleted, so mark the remaining
+        # document record as failed.
+        try:
+            document_storage_service.update_document_status(
+                document_id,
+                "failed",
+            )
+
+        except Exception:
+            logger.exception(
+                "Could not mark document %s as failed",
+                document_id,
+            )
+
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Document vectors were deleted, but metadata "
+                "deletion failed. The document was marked as failed."
+            ),
+        ) from error
+
+    return {
+        "message": "Document deleted successfully.",
+        "document_id": document_id,
+        "status": "deleted",
+    }
+
+
+
+@app.post("/documents/upload")
+async def upload_document(
+    file: Annotated[UploadFile, File(...)],
+):
     if not file.filename:
         raise HTTPException(
             status_code=400,
@@ -106,15 +296,16 @@ async def upload_document(file: Annotated[UploadFile, File(...)]):
             detail="Unsupported file format. Upload PDF, DOCX, or TXT.",
         )
 
-    unique_filename = f"{uuid4().hex}{extension}"
-    file_path = UPLOAD_DIR / unique_filename
+    temporary_filename = f"{uuid4().hex}{extension}"
+    temporary_path = UPLOAD_DIR / temporary_filename
+
+    saved_document_id = None
 
     try:
-        # Read and save file in chunks
+        # Step 1: Receive and temporarily save the upload.
         total_size = 0
 
-        with file_path.open("wb") as destination:
-
+        with temporary_path.open("wb") as destination:
             while True:
                 chunk = await file.read(CHUNK_SIZE)
 
@@ -126,7 +317,10 @@ async def upload_document(file: Annotated[UploadFile, File(...)]):
                 if total_size > MAX_FILE_SIZE:
                     raise HTTPException(
                         status_code=413,
-                        detail="File size exceeds the maximum allowed limit of 10 MB.",
+                        detail=(
+                            "File size exceeds the maximum allowed "
+                            "limit of 10 MB."
+                        ),
                     )
 
                 destination.write(chunk)
@@ -137,39 +331,70 @@ async def upload_document(file: Annotated[UploadFile, File(...)]):
                 detail="Uploaded file is empty.",
             )
 
-        # Validate actual file content
-        validate_file_content(file_path, extension)
+        # Step 2: Validate the uploaded file.
+        validate_file_content(temporary_path, extension)
 
-        # Extract document content
-        result = process_document(str(file_path))
+        # Step 3: Save the document permanently.
+        stored_document = document_storage_service.save_document(
+            source_path=temporary_path,
+            original_filename=file.filename,
+        )
+
+        saved_document_id = stored_document["document_id"]
+
+        # Step 4: Update the processing status.
+        document_storage_service.update_document_status(
+            saved_document_id,
+            "indexing",
+        )
+
+        # Step 5: Index the document using the same document ID.
+        indexing_result = indexing_service.index_document(
+            file_path=stored_document["file_path"],
+            document_id=saved_document_id,
+        )
+
+        # Step 6: Mark the document as successfully indexed.
+        document_storage_service.update_document_status(
+            saved_document_id,
+            "indexed",
+        )
 
         return {
-            "message": "Document uploaded and processed successfully.",
-            "original_filename": file.filename,
-            "stored_filename": unique_filename,
-            "file_type": result["file_type"],
-            "total_pages": result["total_pages"],
-            "extracted_text": result["full_text"],
+            "message": "Document uploaded and indexed successfully.",
+            "document_id": saved_document_id,
+            "filename": stored_document["filename"],
+            "file_type": stored_document["file_type"],
+            "file_size": stored_document["file_size"],
+            "total_chunks": indexing_result["total_chunks"],
+            "stored_chunks": indexing_result["stored_chunks"],
+            "status": "indexed",
         }
 
     except DocumentProcessingError as error:
+        cleanup_stored_document(saved_document_id)
+
         raise HTTPException(
             status_code=422,
             detail=str(error),
-        )
+        ) from error
 
     except HTTPException:
+        cleanup_stored_document(saved_document_id)
         raise
 
     except Exception as error:
+        cleanup_stored_document(saved_document_id)
+
         raise HTTPException(
             status_code=500,
-            detail="An unexpected error occurred while processing the document.",
+            detail=(
+                "An unexpected error occurred while "
+                "uploading or indexing the document."
+            ),
         ) from error
 
     finally:
-        # Remove unsuccessful uploads
-        if file_path.exists():
-            file_path.unlink(missing_ok=True)
-
+        # Remove only the temporary upload.
+        temporary_path.unlink(missing_ok=True)
         await file.close()

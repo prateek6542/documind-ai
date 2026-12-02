@@ -14,22 +14,42 @@ class DocumentIndexingService:
     def __init__(self, vector_store: VectorStore | None = None):
         self.vector_store = vector_store or VectorStore()
 
-    def index_document(self, file_path: str) -> dict:
+    def index_document(
+        self,
+        file_path: str,
+        document_id: str | None = None,
+    ) -> dict:
         """
         Process a document and store its chunks in ChromaDB.
 
         Args:
             file_path: Path to the document.
+            document_id: Optional existing document ID.
+                         If omitted, a new ID is generated.
 
         Returns:
             Summary of the indexing operation.
         """
 
+        if document_id is not None:
+            if not isinstance(document_id, str):
+                raise TypeError("Document ID must be a string.")
+
+            if not document_id.strip():
+                raise ValueError("Document ID cannot be empty.")
+
         # Step 1: Extract document content.
         document_data = process_document(file_path)
 
         # Step 2: Generate metadata-aware chunks.
-        chunks = create_document_chunks(document_data)
+        # Reuse the supplied ID when indexing a stored document.
+        if document_id is not None:
+            chunks = create_document_chunks(
+                document_data,
+                document_id=document_id,
+            )
+        else:
+            chunks = create_document_chunks(document_data)
 
         if not chunks:
             raise ValueError(
