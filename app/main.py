@@ -6,10 +6,13 @@ from uuid import uuid4
 import zipfile
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from pydantic import BaseModel, Field
 
 from app.services.document_processor import DocumentProcessingError
 from app.services.document_storage import document_storage_service
+from app.services.answer_generation import answer_generation_service
 from app.services.indexing import indexing_service
+from app.tasks.document_tasks import index_document_task
 
 
 logger = logging.getLogger(__name__)
@@ -21,6 +24,7 @@ app = FastAPI(
     version="0.1.0",
 )
 
+
 # Temporary upload directory.
 # Permanent documents are stored separately in uploads/.
 UPLOAD_DIR = Path("uploads/temp")
@@ -30,6 +34,23 @@ ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 CHUNK_SIZE = 1024 * 1024  # 1 MB
+
+
+
+class AskDocumentRequest(BaseModel):
+    """Request body for asking a question about one document."""
+
+    question: str = Field(
+        min_length=1,
+        max_length=2000,
+        description="Question to answer using the selected document.",
+    )
+    top_k: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Maximum number of relevant document chunks to retrieve.",
+    )
 
 
 def validate_file_content(file_path: Path, extension: str):
@@ -80,11 +101,10 @@ def validate_file_content(file_path: Path, extension: str):
             ) from error
 
 
-
 def cleanup_stored_document(document_id: str | None) -> None:
     """
     Clean up document vectors, metadata and physical file
-    when upload or indexing fails.
+    when upload fails before background processing is queued.
 
     Preserve the document record if vector cleanup fails,
     so that the remaining data can be investigated.
@@ -134,7 +154,6 @@ def cleanup_stored_document(document_id: str | None) -> None:
                 "Failed to mark document %s as failed",
                 document_id,
             )
-
 
 
 def public_document_metadata(document: dict) -> dict:
@@ -200,6 +219,62 @@ def get_document(document_id: str):
 
     return public_document_metadata(document)
 
+
+@app.post("/documents/{document_id}/ask")
+def ask_document(
+    document_id: str,
+    request: AskDocumentRequest,
+):
+    """
+    Answer a question using only the selected indexed document.
+    """
+
+    # Step 1: Verify that the requested document exists.
+    document = document_storage_service.get_document(document_id)
+
+    if document is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found.",
+        )
+
+    # Step 2: Only indexed documents can be queried.
+    if document.get("status") != "indexed":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Document is not indexed yet. "
+                "Please wait for indexing to complete before asking questions."
+            ),
+        )
+
+    # Reject whitespace-only questions.
+    if not request.question.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Question cannot be empty.",
+        )
+
+    # Step 3: Retrieve and generate an answer restricted to this document.
+    try:
+        result = answer_generation_service.generate_answer(
+            question=request.question.strip(),
+            top_k=request.top_k,
+            document_id=document_id,
+        )
+
+    except Exception as error:
+        logger.exception(
+            "Question answering failed for document %s",
+            document_id,
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="An error occurred while generating the answer.",
+        ) from error
+
+    return result
 
 
 @app.delete("/documents/{document_id}")
@@ -277,11 +352,17 @@ def delete_document(document_id: str):
     }
 
 
-
-@app.post("/documents/upload")
+@app.post("/documents/upload", status_code=202)
 async def upload_document(
     file: Annotated[UploadFile, File(...)],
 ):
+    """
+    Upload a document and queue its indexing in the background.
+
+    The API returns immediately after successfully submitting
+    the indexing task to Celery.
+    """
+
     if not file.filename:
         raise HTTPException(
             status_code=400,
@@ -300,6 +381,7 @@ async def upload_document(
     temporary_path = UPLOAD_DIR / temporary_filename
 
     saved_document_id = None
+    stored_document = None
 
     try:
         # Step 1: Receive and temporarily save the upload.
@@ -342,35 +424,6 @@ async def upload_document(
 
         saved_document_id = stored_document["document_id"]
 
-        # Step 4: Update the processing status.
-        document_storage_service.update_document_status(
-            saved_document_id,
-            "indexing",
-        )
-
-        # Step 5: Index the document using the same document ID.
-        indexing_result = indexing_service.index_document(
-            file_path=stored_document["file_path"],
-            document_id=saved_document_id,
-        )
-
-        # Step 6: Mark the document as successfully indexed.
-        document_storage_service.update_document_status(
-            saved_document_id,
-            "indexed",
-        )
-
-        return {
-            "message": "Document uploaded and indexed successfully.",
-            "document_id": saved_document_id,
-            "filename": stored_document["filename"],
-            "file_type": stored_document["file_type"],
-            "file_size": stored_document["file_size"],
-            "total_chunks": indexing_result["total_chunks"],
-            "stored_chunks": indexing_result["stored_chunks"],
-            "status": "indexed",
-        }
-
     except DocumentProcessingError as error:
         cleanup_stored_document(saved_document_id)
 
@@ -386,11 +439,13 @@ async def upload_document(
     except Exception as error:
         cleanup_stored_document(saved_document_id)
 
+        logger.exception("Document upload failed.")
+
         raise HTTPException(
             status_code=500,
             detail=(
-                "An unexpected error occurred while "
-                "uploading or indexing the document."
+                "An unexpected error occurred while uploading "
+                "the document."
             ),
         ) from error
 
@@ -398,3 +453,38 @@ async def upload_document(
         # Remove only the temporary upload.
         temporary_path.unlink(missing_ok=True)
         await file.close()
+
+    # Step 4: Submit document indexing to Celery.
+    try:
+        task_result = index_document_task.delay(saved_document_id)
+
+    except Exception as error:
+        logger.exception(
+            "Could not queue indexing task for document %s",
+            saved_document_id,
+        )
+
+        # Preserve the original document and metadata.
+        # Its status remains "uploaded" so it can be retried later.
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Document was uploaded, but background indexing "
+                "could not be queued. Please retry indexing later. "
+                f"Document ID: {saved_document_id}"
+            ),
+        ) from error
+
+    # Step 5: Return immediately without waiting for indexing.
+    return {
+        "message": (
+            "Document uploaded successfully. "
+            "Indexing has been queued."
+        ),
+        "document_id": saved_document_id,
+        "filename": stored_document["filename"],
+        "file_type": stored_document["file_type"],
+        "file_size": stored_document["file_size"],
+        "status": "uploaded",
+        "task_id": task_result.id,
+    }

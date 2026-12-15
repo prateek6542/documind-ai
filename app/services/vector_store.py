@@ -74,8 +74,14 @@ class VectorStore:
             if not isinstance(document_id, str) or not document_id.strip():
                 raise ValueError("Document ID must be a non-empty string.")
 
-            if not isinstance(chunk_index, int) or isinstance(chunk_index, bool) or chunk_index < 0:
-                raise ValueError("Chunk index must be a non-negative integer.")
+            if (
+                not isinstance(chunk_index, int)
+                or isinstance(chunk_index, bool)
+                or chunk_index < 0
+            ):
+                raise ValueError(
+                    "Chunk index must be a non-negative integer."
+                )
 
             if not isinstance(chunk["text"], str) or not chunk["text"].strip():
                 raise ValueError("Chunk text cannot be empty.")
@@ -116,9 +122,13 @@ class VectorStore:
         self,
         query_embedding: list[float],
         top_k: int = 3,
+        document_id: str | None = None,
     ) -> list[dict]:
         """
         Search stored chunks using an embedding vector.
+
+        When document_id is supplied, only chunks belonging
+        to that document are searched.
         """
 
         if not isinstance(query_embedding, list) or not query_embedding:
@@ -130,12 +140,30 @@ class VectorStore:
         if top_k <= 0:
             raise ValueError("top_k must be greater than zero.")
 
+        where = None
+
+        if document_id is not None:
+            if not isinstance(document_id, str):
+                raise TypeError(
+                    "Document ID must be a non-empty string."
+                )
+
+            if not document_id.strip():
+                raise ValueError(
+                    "Document ID must be a non-empty string."
+                )
+
+            where = {"document_id": document_id}
+
+        # Check whether the entire collection is empty.
         if self.collection.count() == 0:
             return []
 
+        # Apply document filtering directly in ChromaDB query.
         results = self.collection.query(
             query_embeddings=[query_embedding],
-            n_results=min(top_k, self.collection.count()),
+            n_results=top_k,
+            where=where,
             include=[
                 "documents",
                 "metadatas",

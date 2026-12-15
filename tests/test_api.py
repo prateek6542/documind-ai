@@ -15,7 +15,7 @@ client = TestClient(app)
 
 @pytest.fixture
 def mocked_services(monkeypatch):
-    """Mock storage and indexing so API tests remain isolated."""
+    """Mock storage and Celery task submission."""
 
     document_id = "test-document-123"
 
@@ -32,26 +32,35 @@ def mocked_services(monkeypatch):
             "status": "uploaded",
         }
 
-    def mock_index_document(file_path, document_id):
-        extension = Path(file_path).suffix.lower()
-
-        return {
-            "document_id": document_id,
-            "filename": f"test{extension}",
-            "file_type": extension.lstrip("."),
-            "total_chunks": 2,
-            "stored_chunks": 2,
-            "status": "indexed",
-        }
-
     save_mock = Mock(side_effect=mock_save_document)
     update_status_mock = Mock(return_value=True)
     delete_mock = Mock(return_value=True)
-    index_mock = Mock(side_effect=mock_index_document)
 
     get_document_mock = Mock(return_value=None)
     list_documents_mock = Mock(return_value=[])
     vector_delete_mock = Mock()
+
+    queue_mock = Mock(
+        return_value=Mock(id="test-celery-task-123")
+    )
+
+    answer_mock = Mock(
+        return_value={
+            "question": "What was the revenue growth?",
+            "answer": "Revenue increased by 25 percent. [Source 1]",
+            "sources": [
+                {
+                    "source": "Source 1",
+                    "filename": "company_report.pdf",
+                    "page_number": 1,
+                    "chunk_id": "doc-123_0",
+                    "similarity_score": 0.95,
+                    "text": "Revenue increased by 25 percent.",
+                }
+            ],
+            "status": "success",
+        }
+    )
 
     monkeypatch.setattr(
         "app.main.document_storage_service.save_document",
@@ -79,8 +88,13 @@ def mocked_services(monkeypatch):
     )
 
     monkeypatch.setattr(
-        "app.main.indexing_service.index_document",
-        index_mock,
+        "app.main.index_document_task.delay",
+        queue_mock,
+    )
+
+    monkeypatch.setattr(
+        "app.main.answer_generation_service.generate_answer",
+        answer_mock,
     )
 
     monkeypatch.setattr(
@@ -95,7 +109,8 @@ def mocked_services(monkeypatch):
         "delete": delete_mock,
         "get": get_document_mock,
         "list": list_documents_mock,
-        "index": index_mock,
+        "queue": queue_mock,
+        "answer": answer_mock,
         "vector_delete": vector_delete_mock,
     }
 
@@ -154,21 +169,17 @@ def test_pdf_upload(mocked_services):
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
 
     result = response.json()
 
     assert result["document_id"] == mocked_services["document_id"]
     assert result["file_type"] == "pdf"
-    assert result["status"] == "indexed"
-    assert result["total_chunks"] == 2
+    assert result["status"] == "uploaded"
+    assert result["task_id"] == "test-celery-task-123"
 
     mocked_services["save"].assert_called_once()
-    mocked_services["index"].assert_called_once()
-
-    indexing_call = mocked_services["index"].call_args
-
-    assert indexing_call.kwargs["document_id"] == (
+    mocked_services["queue"].assert_called_once_with(
         mocked_services["document_id"]
     )
 
@@ -188,9 +199,13 @@ def test_docx_upload(mocked_services):
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert response.json()["file_type"] == "docx"
-    assert response.json()["status"] == "indexed"
+    assert response.json()["status"] == "uploaded"
+
+    mocked_services["queue"].assert_called_once_with(
+        mocked_services["document_id"]
+    )
 
 
 def test_txt_upload(mocked_services):
@@ -205,9 +220,13 @@ def test_txt_upload(mocked_services):
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert response.json()["file_type"] == "txt"
-    assert response.json()["status"] == "indexed"
+    assert response.json()["status"] == "uploaded"
+
+    mocked_services["queue"].assert_called_once_with(
+        mocked_services["document_id"]
+    )
 
 
 def test_unsupported_file():
@@ -281,15 +300,15 @@ def test_upload_cleanup(mocked_services):
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert set(UPLOAD_DIR.iterdir()) == existing_files
 
 
-def test_indexing_failure_removes_stored_document(
+def test_queue_failure_preserves_uploaded_document(
     mocked_services,
 ):
-    mocked_services["index"].side_effect = RuntimeError(
-        "Indexing failed"
+    mocked_services["queue"].side_effect = RuntimeError(
+        "Celery broker unavailable"
     )
 
     response = client.post(
@@ -299,14 +318,18 @@ def test_indexing_failure_removes_stored_document(
         },
     )
 
-    assert response.status_code == 500
+    assert response.status_code == 503
 
-    mocked_services["delete"].assert_called_once_with(
-        mocked_services["document_id"]
-    )
+    assert "Document ID:" in response.json()["detail"]
+
+    mocked_services["save"].assert_called_once()
+    mocked_services["queue"].assert_called_once()
+
+    # The document is preserved for a future retry.
+    mocked_services["delete"].assert_not_called()
 
 
-def test_document_status_updated_during_upload(
+def test_document_remains_uploaded_when_task_is_queued(
     mocked_services,
 ):
     response = client.post(
@@ -316,21 +339,11 @@ def test_document_status_updated_during_upload(
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
+    assert response.json()["status"] == "uploaded"
 
-    assert mocked_services["update_status"].call_count == 2
-
-    calls = mocked_services["update_status"].call_args_list
-
-    assert calls[0].args == (
-        mocked_services["document_id"],
-        "indexing",
-    )
-
-    assert calls[1].args == (
-        mocked_services["document_id"],
-        "indexed",
-    )
+    # The Celery worker manages indexing status transitions.
+    mocked_services["update_status"].assert_not_called()
 
 
 # --------------------------------------------------
@@ -404,6 +417,147 @@ def test_get_nonexistent_document(mocked_services):
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Document not found."
+
+
+def test_ask_document_successfully(mocked_services):
+    mocked_services["get"].return_value = {
+        "document_id": "doc-123",
+        "filename": "company_report.pdf",
+        "status": "indexed",
+    }
+
+    response = client.post(
+        "/documents/doc-123/ask",
+        json={
+            "question": "What was the revenue growth?",
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+
+    assert result["status"] == "success"
+    assert result["answer"] == (
+        "Revenue increased by 25 percent. [Source 1]"
+    )
+    assert result["sources"][0]["filename"] == "company_report.pdf"
+
+    mocked_services["answer"].assert_called_once_with(
+        question="What was the revenue growth?",
+        top_k=3,
+        document_id="doc-123",
+    )
+
+
+def test_ask_document_with_custom_top_k(mocked_services):
+    mocked_services["get"].return_value = {
+        "document_id": "doc-123",
+        "filename": "company_report.pdf",
+        "status": "indexed",
+    }
+
+    response = client.post(
+        "/documents/doc-123/ask",
+        json={
+            "question": "Summarize the report.",
+            "top_k": 5,
+        },
+    )
+
+    assert response.status_code == 200
+
+    mocked_services["answer"].assert_called_once_with(
+        question="Summarize the report.",
+        top_k=5,
+        document_id="doc-123",
+    )
+
+
+def test_ask_nonexistent_document(mocked_services):
+    mocked_services["get"].return_value = None
+
+    response = client.post(
+        "/documents/unknown-id/ask",
+        json={"question": "What is this document about?"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Document not found."
+    mocked_services["answer"].assert_not_called()
+
+
+def test_ask_document_before_indexing_is_complete(mocked_services):
+    mocked_services["get"].return_value = {
+        "document_id": "doc-123",
+        "filename": "company_report.pdf",
+        "status": "indexing",
+    }
+
+    response = client.post(
+        "/documents/doc-123/ask",
+        json={"question": "What is this document about?"},
+    )
+
+    assert response.status_code == 409
+    assert "not indexed yet" in response.json()["detail"]
+    mocked_services["answer"].assert_not_called()
+
+
+def test_ask_document_rejects_whitespace_question(mocked_services):
+    mocked_services["get"].return_value = {
+        "document_id": "doc-123",
+        "filename": "company_report.pdf",
+        "status": "indexed",
+    }
+
+    response = client.post(
+        "/documents/doc-123/ask",
+        json={"question": "   "},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Question cannot be empty."
+    mocked_services["answer"].assert_not_called()
+
+
+def test_ask_document_rejects_invalid_top_k(mocked_services):
+    mocked_services["get"].return_value = {
+        "document_id": "doc-123",
+        "filename": "company_report.pdf",
+        "status": "indexed",
+    }
+
+    response = client.post(
+        "/documents/doc-123/ask",
+        json={
+            "question": "What is this document about?",
+            "top_k": 0,
+        },
+    )
+
+    assert response.status_code == 422
+    mocked_services["answer"].assert_not_called()
+
+
+def test_ask_document_handles_answer_generation_failure(mocked_services):
+    mocked_services["get"].return_value = {
+        "document_id": "doc-123",
+        "filename": "company_report.pdf",
+        "status": "indexed",
+    }
+    mocked_services["answer"].side_effect = RuntimeError(
+        "Local language model unavailable"
+    )
+
+    response = client.post(
+        "/documents/doc-123/ask",
+        json={"question": "What is this document about?"},
+    )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == (
+        "An error occurred while generating the answer."
+    )
 
 
 def test_delete_document_successfully(mocked_services):
@@ -488,7 +642,8 @@ def test_delete_document_handles_metadata_deletion_failure(
     mocked_services["delete"].assert_called_once_with(
         "doc-123"
     )
+
     mocked_services["update_status"].assert_called_once_with(
-    "doc-123",
-    "failed",
+        "doc-123",
+        "failed",
     )

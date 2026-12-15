@@ -1,4 +1,3 @@
-
 import re
 
 from app.services.search import semantic_search_service
@@ -44,12 +43,12 @@ class AnswerGenerationService:
                 source_details += f", Page: {page_number}"
 
             context_parts.append(
-                f"[Source {index}]\n"
-                f"{source_details}\n"
-                f"Content:\n{chunk['text']}"
+                f"[Source {index}]\\n"
+                f"{source_details}\\n"
+                f"Content:\\n{chunk['text']}"
             )
 
-        context = "\n\n".join(context_parts)
+        context = "\\n\\n".join(context_parts)
 
         return f"""
 You are DocuMind AI, an intelligent document research assistant.
@@ -154,9 +153,13 @@ ANSWER:
         self,
         question: str,
         top_k: int = 3,
+        document_id: str | None = None,
     ) -> dict:
         """
         Retrieve relevant chunks and generate a grounded answer.
+
+        If document_id is supplied, retrieval is restricted
+        to that document.
         """
 
         if not isinstance(question, str):
@@ -166,9 +169,17 @@ ANSWER:
             raise ValueError("Question cannot be empty.")
 
         # Step 1: Retrieve relevant document chunks.
+        # Keep the legacy call shape when no document ID is supplied.
+        search_arguments = {
+            "query": question.strip(),
+            "top_k": top_k,
+        }
+
+        if document_id is not None:
+            search_arguments["document_id"] = document_id
+
         retrieved_chunks = self.search_service.search_documents(
-            query=question.strip(),
-            top_k=top_k,
+            **search_arguments
         )
 
         # Step 2: Handle empty retrieval results.
@@ -213,7 +224,6 @@ ANSWER:
             })
 
         # Step 6: Accept legitimate insufficient-context refusals.
-        # These responses do not make factual claims requiring citations.
         if self.is_insufficient_context(answer):
             return {
                 "question": question,

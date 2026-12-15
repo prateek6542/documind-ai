@@ -1,13 +1,36 @@
 
+import re
+from typing import ClassVar
+
 from app.services.embedding import embedding_service
 from app.services.vector_store import VectorStore
 
 
 class SemanticSearchService:
     """
-    Search persistently stored document chunks
-    using natural-language queries.
+    Search document chunks using hybrid semantic and
+    keyword-based relevance ranking.
     """
+
+    STOP_WORDS: ClassVar[set[str]] = {
+        "a", "an", "and", "are", "as", "at", "be", "by",
+        "can", "could", "did", "do", "does", "for", "from",
+        "had", "has", "have", "how", "i", "in", "into",
+        "is", "it", "me", "my", "of", "on", "or", "our",
+        "please", "the", "their", "them", "there", "these",
+        "they", "this", "those", "to", "was", "we", "were",
+        "what", "when", "where", "which", "who", "why",
+        "with", "would", "you", "your",
+    }
+
+    # Keep the semantic threshold as a safety check.
+    # Strong keyword matches can also qualify a result.
+    KEYWORD_MATCH_THRESHOLD = 0.40
+
+    # Combined score:
+    # 65% semantic similarity + 35% keyword relevance.
+    SEMANTIC_WEIGHT = 0.65
+    KEYWORD_WEIGHT = 0.35
 
     def __init__(
         self,
@@ -30,16 +53,82 @@ class SemanticSearchService:
         self.vector_store = vector_store or VectorStore()
         self.min_similarity_score = min_similarity_score
 
+    @staticmethod
+    def normalize_token(token: str) -> str:
+        """
+        Normalize common plural word forms.
+
+        Examples:
+            visits -> visit
+            visitors -> visitor
+            policies -> policy
+        """
+
+        if len(token) > 4 and token.endswith("ies"):
+            return token[:-3] + "y"
+
+        if (
+            len(token) > 4
+            and token.endswith("s")
+            and not token.endswith("ss")
+        ):
+            return token[:-1]
+
+        return token
+
+    @classmethod
+    def tokenize(cls, text: str) -> set[str]:
+        """
+        Convert text into normalized meaningful tokens.
+        """
+
+        tokens = re.findall(r"[a-z0-9]+", text.lower())
+
+        return {
+            cls.normalize_token(token)
+            for token in tokens
+            if token not in cls.STOP_WORDS
+        }
+
+    @classmethod
+    def calculate_keyword_score(
+        cls,
+        query: str,
+        document_text: str,
+    ) -> float:
+        """
+        Calculate the proportion of meaningful query terms
+        found in a document chunk.
+        """
+
+        query_tokens = cls.tokenize(query)
+
+        if not query_tokens:
+            return 0.0
+
+        document_tokens = cls.tokenize(document_text)
+
+        matching_tokens = query_tokens.intersection(
+            document_tokens
+        )
+
+        return len(matching_tokens) / len(query_tokens)
+
     def search_documents(
         self,
         query: str,
         top_k: int = 3,
+        document_id: str | None = None,
     ) -> list[dict]:
         """
-        Find relevant document chunks for a query.
+        Find relevant document chunks using hybrid retrieval.
 
-        Results below the minimum similarity score
-        are excluded.
+        A larger candidate set is retrieved from ChromaDB.
+        Results are then filtered and ranked using semantic
+        similarity and keyword relevance.
+
+        If document_id is supplied, retrieval is restricted
+        to that document.
         """
 
         if not isinstance(query, str):
@@ -54,28 +143,77 @@ class SemanticSearchService:
         if top_k <= 0:
             raise ValueError("top_k must be greater than zero.")
 
+        if document_id is not None:
+            if not isinstance(document_id, str):
+                raise TypeError(
+                    "Document ID must be a non-empty string."
+                )
+
+            if not document_id.strip():
+                raise ValueError(
+                    "Document ID must be a non-empty string."
+                )
+
+        # Avoid unnecessary embedding generation for an empty database.
         if self.vector_store.count() == 0:
             return []
 
-        # Generate embedding for the user's question.
+        normalized_query = query.strip()
+
+        # Retrieve more candidates than the final requested count.
+        # This gives the hybrid ranking stage more opportunities
+        # to find relevant chunks.
+        candidate_k = max(top_k * 10, 50)
+
         query_embedding = embedding_service.generate_embedding(
-            query.strip()
+            normalized_query
         )
 
-        # Search the persistent vector database.
         results = self.vector_store.search(
             query_embedding=query_embedding,
-            top_k=top_k,
+            top_k=candidate_k,
+            document_id=document_id,
         )
 
-        # Reject results below the configured threshold.
-        filtered_results = [
-            result
-            for result in results
-            if result["similarity_score"] >= self.min_similarity_score
-        ]
+        ranked_results = []
 
-        return filtered_results
+        for result in results:
+            similarity_score = result["similarity_score"]
+
+            keyword_score = self.calculate_keyword_score(
+                normalized_query,
+                result["text"],
+            )
+
+            # Keep results that have either:
+            # 1. Sufficient semantic similarity, or
+            # 2. A strong keyword match.
+            if (
+                similarity_score < self.min_similarity_score
+                and keyword_score < self.KEYWORD_MATCH_THRESHOLD
+            ):
+                continue
+
+            combined_score = (
+                self.SEMANTIC_WEIGHT * similarity_score
+                + self.KEYWORD_WEIGHT * keyword_score
+            )
+
+            ranked_results.append(
+                (combined_score, result)
+            )
+
+        # Highest combined relevance score first.
+        ranked_results.sort(
+            key=lambda item: item[0],
+            reverse=True,
+        )
+
+        # Preserve the original result structure.
+        return [
+            result
+            for _, result in ranked_results[:top_k]
+        ]
 
 
 # Reusable application-level service.

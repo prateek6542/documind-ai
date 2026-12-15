@@ -58,11 +58,12 @@ def test_search_returns_relevant_results(
 
     mock_vector_store.search.assert_called_once_with(
         query_embedding=[0.1, 0.2, 0.3],
-        top_k=3,
+        top_k=50,
+        document_id=None,
     )
 
 
-def test_search_respects_top_k(
+def test_search_uses_larger_candidate_pool(
     search_service,
     mock_vector_store,
 ):
@@ -79,7 +80,31 @@ def test_search_respects_top_k(
             top_k=5,
         )
 
-    assert mock_vector_store.search.call_args.kwargs["top_k"] == 5
+    assert mock_vector_store.search.call_args.kwargs["top_k"] == 50
+
+
+def test_search_filters_by_document_id(
+    search_service,
+    mock_vector_store,
+):
+    mock_vector_store.count.return_value = 5
+    mock_vector_store.search.return_value = []
+
+    with patch(
+        "app.services.search.embedding_service.generate_embedding",
+        return_value=[0.1, 0.2, 0.3],
+    ):
+
+        search_service.search_documents(
+            "Find revenue information",
+            document_id="doc_123",
+        )
+
+    mock_vector_store.search.assert_called_once_with(
+        query_embedding=[0.1, 0.2, 0.3],
+        top_k=50,
+        document_id="doc_123",
+    )
 
 
 def test_search_returns_empty_when_database_is_empty(
@@ -136,7 +161,7 @@ def test_boolean_top_k_raises_error(search_service):
         )
 
 
-def test_low_similarity_results_are_filtered(
+def test_low_similarity_unrelated_results_are_filtered(
     search_service,
     mock_vector_store,
 ):
@@ -192,3 +217,121 @@ def test_invalid_similarity_threshold_value(mock_vector_store):
             vector_store=mock_vector_store,
             min_similarity_score=1.5,
         )
+
+
+def test_invalid_document_id_type(search_service):
+    with pytest.raises(
+        TypeError,
+        match="Document ID must be a non-empty string",
+    ):
+        search_service.search_documents(
+            "Find revenue",
+            document_id=123,
+        )
+
+
+def test_empty_document_id_raises_error(search_service):
+    with pytest.raises(
+        ValueError,
+        match="Document ID must be a non-empty string",
+    ):
+        search_service.search_documents(
+            "Find revenue",
+            document_id="   ",
+        )
+
+
+def test_keyword_match_can_recover_low_similarity_chunk(
+    search_service,
+    mock_vector_store,
+):
+    mock_vector_store.count.return_value = 5
+
+    mock_vector_store.search.return_value = [
+        {
+            "chunk_id": "budget_chunk",
+            "text": "The quarterly budget and expenditure were recorded.",
+            "metadata": {"filename": "report.pdf"},
+            "similarity_score": 0.279,
+        },
+        {
+            "chunk_id": "visitor_chunk",
+            "text": (
+                "During the quarter, the library recorded "
+                "4,800 visitor visits."
+            ),
+            "metadata": {"filename": "report.pdf"},
+            "similarity_score": 0.199,
+        },
+    ]
+
+    with patch(
+        "app.services.search.embedding_service.generate_embedding",
+        return_value=[0.1, 0.2, 0.3],
+    ):
+        results = search_service.search_documents(
+            "What was the total number of visitor visits?"
+        )
+
+    assert len(results) == 2
+    assert results[0]["chunk_id"] == "visitor_chunk"
+    assert results[1]["chunk_id"] == "budget_chunk"
+
+
+def test_keyword_score_normalizes_plural_words():
+    score = SemanticSearchService.calculate_keyword_score(
+        "visitor visits",
+        "The library recorded visitors visit.",
+    )
+
+    assert score == 1.0
+
+
+def test_keyword_score_ignores_common_stop_words():
+    score = SemanticSearchService.calculate_keyword_score(
+        "What was the total number of visitor visits?",
+        "The library recorded 4,800 visitor visits.",
+    )
+
+    assert score == 0.5
+
+
+def test_search_limits_final_results_to_top_k(
+    search_service,
+    mock_vector_store,
+):
+    mock_vector_store.count.return_value = 5
+
+    mock_vector_store.search.return_value = [
+        {
+            "chunk_id": "doc_1",
+            "text": "Revenue growth increased significantly.",
+            "metadata": {},
+            "similarity_score": 0.90,
+        },
+        {
+            "chunk_id": "doc_2",
+            "text": "Revenue growth was positive.",
+            "metadata": {},
+            "similarity_score": 0.80,
+        },
+        {
+            "chunk_id": "doc_3",
+            "text": "Revenue growth improved.",
+            "metadata": {},
+            "similarity_score": 0.70,
+        },
+    ]
+
+    with patch(
+        "app.services.search.embedding_service.generate_embedding",
+        return_value=[0.1, 0.2, 0.3],
+    ):
+        results = search_service.search_documents(
+            "What was the revenue growth?",
+            top_k=2,
+        )
+
+    assert len(results) == 2
+    assert results[0]["chunk_id"] == "doc_1"
+    assert results[1]["chunk_id"] == "doc_2"
