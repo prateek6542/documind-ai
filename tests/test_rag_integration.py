@@ -5,6 +5,9 @@ from app.services.answer_generation import AnswerGenerationService
 from app.services.vector_store import VectorStore
 
 
+TEST_OWNER_ID = "test-owner-123"
+
+
 def test_real_rag_question_answering(tmp_path):
 
     # Step 1: Create a sample company report.
@@ -52,17 +55,20 @@ def test_real_rag_question_answering(tmp_path):
         search_service=search_service
     )
 
-    # Step 4: Index the document.
+    # Step 4: Index the document with its owner ID.
     indexing_result = indexing_service.index_document(
-        str(document_path)
+        file_path=str(document_path),
+        owner_id=TEST_OWNER_ID,
     )
 
     assert indexing_result["status"] == "indexed"
+    assert indexing_result["owner_id"] == TEST_OWNER_ID
     assert indexing_result["stored_chunks"] > 0
 
     # Step 5: Ask a question whose answer exists.
     result = answer_service.generate_answer(
-        "How much revenue did the company generate in 2025?",
+        question="How much revenue did the company generate in 2025?",
+        owner_id=TEST_OWNER_ID,
         top_k=3,
     )
 
@@ -124,14 +130,19 @@ def test_rag_handles_missing_information(tmp_path):
         search_service=search_service
     )
 
-    # Step 4: Index the document.
-    indexing_service.index_document(
-        str(document_path)
+    # Step 4: Index the document with its owner ID.
+    indexing_result = indexing_service.index_document(
+        file_path=str(document_path),
+        owner_id=TEST_OWNER_ID,
     )
+
+    assert indexing_result["status"] == "indexed"
+    assert indexing_result["owner_id"] == TEST_OWNER_ID
 
     # Step 5: Ask a question whose answer is missing.
     result = answer_service.generate_answer(
-        "What was the company's net profit in 2025?",
+        question="What was the company's net profit in 2025?",
+        owner_id=TEST_OWNER_ID,
         top_k=3,
     )
 

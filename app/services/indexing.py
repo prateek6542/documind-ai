@@ -17,6 +17,7 @@ class DocumentIndexingService:
     def index_document(
         self,
         file_path: str,
+        owner_id: str,
         document_id: str | None = None,
     ) -> dict:
         """
@@ -24,12 +25,15 @@ class DocumentIndexingService:
 
         Args:
             file_path: Path to the document.
+            owner_id: ID of the user who owns the document.
             document_id: Optional existing document ID.
-                         If omitted, a new ID is generated.
 
         Returns:
             Summary of the indexing operation.
         """
+
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError("A valid document owner is required.")
 
         if document_id is not None:
             if not isinstance(document_id, str):
@@ -41,8 +45,7 @@ class DocumentIndexingService:
         # Step 1: Extract document content.
         document_data = process_document(file_path)
 
-        # Step 2: Generate metadata-aware chunks.
-        # Reuse the supplied ID when indexing a stored document.
+        # Step 2: Generate document chunks.
         if document_id is not None:
             chunks = create_document_chunks(
                 document_data,
@@ -56,17 +59,29 @@ class DocumentIndexingService:
                 "No text chunks were generated from the document."
             )
 
-        # Step 3: Generate embeddings.
-        embedded_chunks = embed_chunks(chunks)
+        # Step 3: Attach the authoritative document owner
+        # to every chunk before generating embeddings.
+        owned_chunks = []
 
-        # Step 4: Store chunks and embeddings.
+        for chunk in chunks:
+            owned_chunk = {
+                **chunk,
+                "owner_id": owner_id,
+            }
+            owned_chunks.append(owned_chunk)
+
+        # Step 4: Generate embeddings.
+        embedded_chunks = embed_chunks(owned_chunks)
+
+        # Step 5: Store chunks and embeddings.
         stored_count = self.vector_store.add_chunks(
             embedded_chunks
         )
 
-        # Step 5: Return indexing summary.
+        # Step 6: Return indexing summary.
         return {
             "document_id": chunks[0]["document_id"],
+            "owner_id": owner_id,
             "filename": document_data["filename"],
             "file_type": document_data["file_type"],
             "total_chunks": len(chunks),
@@ -75,5 +90,5 @@ class DocumentIndexingService:
         }
 
 
-# Reusable service instance.
+# Reusable application-level service.
 indexing_service = DocumentIndexingService()

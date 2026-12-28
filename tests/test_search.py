@@ -6,6 +6,9 @@ import pytest
 from app.services.search import SemanticSearchService
 
 
+TEST_OWNER_ID = "test-owner-123"
+
+
 @pytest.fixture
 def mock_vector_store():
     return Mock()
@@ -30,6 +33,7 @@ def test_search_returns_relevant_results(
             "text": "Revenue increased by 25 percent.",
             "metadata": {
                 "document_id": "doc_123",
+                "owner_id": TEST_OWNER_ID,
                 "filename": "report.pdf",
                 "file_type": "pdf",
                 "chunk_index": 0,
@@ -47,7 +51,8 @@ def test_search_returns_relevant_results(
     ) as mock_embedding:
 
         results = search_service.search_documents(
-            "What was the revenue growth?"
+            "What was the revenue growth?",
+            owner_id=TEST_OWNER_ID,
         )
 
     assert results == expected_results
@@ -58,6 +63,7 @@ def test_search_returns_relevant_results(
 
     mock_vector_store.search.assert_called_once_with(
         query_embedding=[0.1, 0.2, 0.3],
+        owner_id=TEST_OWNER_ID,
         top_k=50,
         document_id=None,
     )
@@ -77,10 +83,15 @@ def test_search_uses_larger_candidate_pool(
 
         search_service.search_documents(
             "Find revenue information",
+            owner_id=TEST_OWNER_ID,
             top_k=5,
         )
 
     assert mock_vector_store.search.call_args.kwargs["top_k"] == 50
+    assert (
+        mock_vector_store.search.call_args.kwargs["owner_id"]
+        == TEST_OWNER_ID
+    )
 
 
 def test_search_filters_by_document_id(
@@ -97,11 +108,13 @@ def test_search_filters_by_document_id(
 
         search_service.search_documents(
             "Find revenue information",
+            owner_id=TEST_OWNER_ID,
             document_id="doc_123",
         )
 
     mock_vector_store.search.assert_called_once_with(
         query_embedding=[0.1, 0.2, 0.3],
+        owner_id=TEST_OWNER_ID,
         top_k=50,
         document_id="doc_123",
     )
@@ -118,7 +131,8 @@ def test_search_returns_empty_when_database_is_empty(
     ) as mock_embedding:
 
         results = search_service.search_documents(
-            "Find revenue information"
+            "Find revenue information",
+            owner_id=TEST_OWNER_ID,
         )
 
     assert results == []
@@ -129,18 +143,25 @@ def test_search_returns_empty_when_database_is_empty(
 
 def test_empty_query_raises_error(search_service):
     with pytest.raises(ValueError, match="Query cannot be empty"):
-        search_service.search_documents("   ")
+        search_service.search_documents(
+            "   ",
+            owner_id=TEST_OWNER_ID,
+        )
 
 
 def test_invalid_query_type_raises_error(search_service):
     with pytest.raises(TypeError, match="Query must be a string"):
-        search_service.search_documents(123)
+        search_service.search_documents(
+            123,
+            owner_id=TEST_OWNER_ID,
+        )
 
 
 def test_invalid_top_k_type_raises_error(search_service):
     with pytest.raises(TypeError, match="top_k must be an integer"):
         search_service.search_documents(
             "Find revenue",
+            owner_id=TEST_OWNER_ID,
             top_k=2.5,
         )
 
@@ -149,6 +170,7 @@ def test_invalid_top_k_value_raises_error(search_service):
     with pytest.raises(ValueError, match="top_k must be greater than zero"):
         search_service.search_documents(
             "Find revenue",
+            owner_id=TEST_OWNER_ID,
             top_k=0,
         )
 
@@ -157,6 +179,7 @@ def test_boolean_top_k_raises_error(search_service):
     with pytest.raises(TypeError, match="top_k must be an integer"):
         search_service.search_documents(
             "Find revenue",
+            owner_id=TEST_OWNER_ID,
             top_k=True,
         )
 
@@ -187,7 +210,8 @@ def test_low_similarity_unrelated_results_are_filtered(
         return_value=[0.1, 0.2, 0.3],
     ):
         results = search_service.search_documents(
-            "Find relevant information."
+            "Find relevant information.",
+            owner_id=TEST_OWNER_ID,
         )
 
     assert len(results) == 1
@@ -226,6 +250,7 @@ def test_invalid_document_id_type(search_service):
     ):
         search_service.search_documents(
             "Find revenue",
+            owner_id=TEST_OWNER_ID,
             document_id=123,
         )
 
@@ -237,6 +262,7 @@ def test_empty_document_id_raises_error(search_service):
     ):
         search_service.search_documents(
             "Find revenue",
+            owner_id=TEST_OWNER_ID,
             document_id="   ",
         )
 
@@ -270,7 +296,8 @@ def test_keyword_match_can_recover_low_similarity_chunk(
         return_value=[0.1, 0.2, 0.3],
     ):
         results = search_service.search_documents(
-            "What was the total number of visitor visits?"
+            "What was the total number of visitor visits?",
+            owner_id=TEST_OWNER_ID,
         )
 
     assert len(results) == 2
@@ -329,9 +356,37 @@ def test_search_limits_final_results_to_top_k(
     ):
         results = search_service.search_documents(
             "What was the revenue growth?",
+            owner_id=TEST_OWNER_ID,
             top_k=2,
         )
 
     assert len(results) == 2
     assert results[0]["chunk_id"] == "doc_1"
     assert results[1]["chunk_id"] == "doc_2"
+
+
+# --------------------------------------------------
+# Ownership validation tests
+# --------------------------------------------------
+
+@pytest.mark.parametrize(
+    "owner_id",
+    [
+        "",
+        "   ",
+        None,
+        123,
+    ],
+)
+def test_search_rejects_invalid_owner_id(
+    search_service,
+    owner_id,
+):
+    with pytest.raises(
+        ValueError,
+        match="owner",
+    ):
+        search_service.search_documents(
+            "Find revenue information",
+            owner_id=owner_id,
+        )

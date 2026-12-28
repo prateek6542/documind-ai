@@ -4,6 +4,9 @@ from app.services.search import SemanticSearchService
 from app.services.vector_store import VectorStore
 
 
+TEST_OWNER_ID = "test-owner-123"
+
+
 def test_retrieval_quality(tmp_path):
 
     # Step 1: Create a sample company report.
@@ -46,12 +49,14 @@ def test_retrieval_quality(tmp_path):
         vector_store=vector_store,
     )
 
-    # Step 4: Index the document.
+    # Step 4: Index the document with its owner ID.
     indexing_result = indexing_service.index_document(
-        str(document_path)
+        file_path=str(document_path),
+        owner_id=TEST_OWNER_ID,
     )
 
     assert indexing_result["status"] == "indexed"
+    assert indexing_result["owner_id"] == TEST_OWNER_ID
     assert indexing_result["stored_chunks"] > 0
 
     # Step 5: Test relevant and irrelevant questions.
@@ -67,6 +72,7 @@ def test_retrieval_quality(tmp_path):
 
         results = search_service.search_documents(
             query=query,
+            owner_id=TEST_OWNER_ID,
             top_k=3,
         )
 
@@ -102,3 +108,5 @@ def test_retrieval_quality(tmp_path):
                 result["similarity_score"],
                 float,
             )
+
+            assert result["metadata"]["owner_id"] == TEST_OWNER_ID

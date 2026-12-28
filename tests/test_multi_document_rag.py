@@ -5,6 +5,9 @@ from app.services.answer_generation import AnswerGenerationService
 from app.services.vector_store import VectorStore
 
 
+TEST_OWNER_ID = "test-owner-123"
+
+
 def test_search_across_multiple_documents(tmp_path):
 
     # Create two independent documents.
@@ -56,17 +59,22 @@ def test_search_across_multiple_documents(tmp_path):
         search_service=search_service
     )
 
-    # Index both documents.
+    # Index both documents under the same owner.
     finance_result = indexing_service.index_document(
-        str(finance_path)
+        file_path=str(finance_path),
+        owner_id=TEST_OWNER_ID,
     )
 
     employee_result = indexing_service.index_document(
-        str(employee_path)
+        file_path=str(employee_path),
+        owner_id=TEST_OWNER_ID,
     )
 
     assert finance_result["status"] == "indexed"
     assert employee_result["status"] == "indexed"
+
+    assert finance_result["owner_id"] == TEST_OWNER_ID
+    assert employee_result["owner_id"] == TEST_OWNER_ID
 
     assert vector_store.count() == (
         finance_result["stored_chunks"]
@@ -76,6 +84,7 @@ def test_search_across_multiple_documents(tmp_path):
     # Search specifically for employee information.
     results = search_service.search_documents(
         query="How many full-time employees worked at the company?",
+        owner_id=TEST_OWNER_ID,
         top_k=3,
     )
 
@@ -89,7 +98,8 @@ def test_search_across_multiple_documents(tmp_path):
 
     # Generate a grounded answer.
     answer = answer_service.generate_answer(
-        "How many full-time employees did the company have in 2025?",
+        question="How many full-time employees did the company have in 2025?",
+        owner_id=TEST_OWNER_ID,
         top_k=3,
     )
 
@@ -101,7 +111,6 @@ def test_search_across_multiple_documents(tmp_path):
         print(source)
 
     assert answer["status"] == "success"
-
     assert "420" in answer["answer"]
 
     assert any(

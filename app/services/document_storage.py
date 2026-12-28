@@ -32,13 +32,11 @@ class DocumentStorageService:
     ):
         self.storage_dir = Path(storage_dir)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
-
         self.session_factory = session_factory or SessionLocal
 
     @staticmethod
     def _safe_original_filename(filename: str) -> str:
         """Remove directory components from the original filename."""
-
         if not isinstance(filename, str) or not filename.strip():
             raise ValueError("A valid original filename is required.")
 
@@ -53,7 +51,6 @@ class DocumentStorageService:
     @staticmethod
     def _document_to_dict(document: Document) -> dict:
         """Convert a SQLAlchemy document model into a dictionary."""
-
         return {
             "document_id": document.document_id,
             "filename": document.filename,
@@ -62,6 +59,7 @@ class DocumentStorageService:
             "file_size": document.file_size,
             "file_path": document.file_path,
             "status": document.status,
+            "owner_id": document.owner_id,
             "created_at": document.created_at.isoformat(),
         }
 
@@ -69,8 +67,11 @@ class DocumentStorageService:
         self,
         source_path: str,
         original_filename: str,
+        owner_id: str,
     ) -> dict:
-        """Copy a document into permanent storage and save its metadata."""
+        """Save a document and associate it with its owning user."""
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError("A valid document owner is required.")
 
         source = Path(source_path)
 
@@ -78,16 +79,12 @@ class DocumentStorageService:
             raise FileNotFoundError("Source document does not exist.")
 
         filename = self._safe_original_filename(original_filename)
-
-        # Keep the extension with its dot for validation and filenames.
         extension = Path(filename).suffix.lower()
 
         if extension not in self.ALLOWED_EXTENSIONS:
             raise ValueError("Unsupported document type.")
 
-        # Store file_type without the dot, e.g. "pdf", "txt".
         file_type = extension.lstrip(".")
-
         file_size = source.stat().st_size
 
         if file_size <= 0:
@@ -108,13 +105,13 @@ class DocumentStorageService:
                 file_size=file_size,
                 file_path=str(destination.resolve()),
                 status="uploaded",
+                owner_id=owner_id,
             )
 
             with self.session_factory() as db:
                 db.add(document)
                 db.commit()
                 db.refresh(document)
-
                 return self._document_to_dict(document)
 
         except Exception as error:
@@ -127,9 +124,37 @@ class DocumentStorageService:
                 "Could not save document metadata."
             ) from error
 
-    def get_document(self, document_id: str) -> dict | None:
-        """Retrieve a document using its ID."""
+    def get_document(
+        self,
+        document_id: str,
+        owner_id: str,
+    ) -> dict | None:
+        """Retrieve a document only if it belongs to the specified user."""
+        try:
+            with self.session_factory() as db:
+                statement = select(Document).where(
+                    Document.document_id == document_id,
+                    Document.owner_id == owner_id,
+                )
+                document = db.scalar(statement)
 
+                if document is None:
+                    return None
+
+                return self._document_to_dict(document)
+
+        except SQLAlchemyError as error:
+            raise DocumentStorageError(
+                "Could not retrieve document."
+            ) from error
+
+    def get_document_internal(self, document_id: str) -> dict | None:
+        """
+        Retrieve document metadata for trusted internal services.
+
+        This method deliberately does not apply an owner filter.
+        Do not expose it through an unauthenticated API endpoint.
+        """
         try:
             with self.session_factory() as db:
                 document = db.get(Document, document_id)
@@ -144,13 +169,14 @@ class DocumentStorageService:
                 "Could not retrieve document."
             ) from error
 
-    def list_documents(self) -> list[dict]:
-        """Return all documents, newest first."""
-
+    def list_documents(self, owner_id: str) -> list[dict]:
+        """Return only the specified user's documents, newest first."""
         try:
             with self.session_factory() as db:
-                statement = select(Document).order_by(
-                    Document.created_at.desc()
+                statement = (
+                    select(Document)
+                    .where(Document.owner_id == owner_id)
+                    .order_by(Document.created_at.desc())
                 )
 
                 documents = db.scalars(statement).all()
@@ -170,8 +196,7 @@ class DocumentStorageService:
         document_id: str,
         status: str,
     ) -> bool:
-        """Update the processing status of a document."""
-
+        """Update a document's processing status for internal services."""
         if status not in self.ALLOWED_STATUSES:
             raise ValueError("Invalid document status.")
 
@@ -184,7 +209,6 @@ class DocumentStorageService:
 
                 document.status = status
                 db.commit()
-
                 return True
 
         except SQLAlchemyError as error:
@@ -192,21 +216,28 @@ class DocumentStorageService:
                 "Could not update document status."
             ) from error
 
-    def delete_document(self, document_id: str) -> bool:
+    def delete_document(
+        self,
+        document_id: str,
+        owner_id: str,
+    ) -> bool:
         """
-        Safely delete a document using a temporary quarantine.
+        Delete a document only if it belongs to the specified user.
 
-        If database deletion fails, restore the physical file.
-        Returns False if the document does not exist.
+        The physical file is moved to quarantine before metadata deletion.
+        If database deletion fails, the physical file is restored.
         """
-
         quarantine_path = None
         original_path = None
         file_moved = False
 
         try:
             with self.session_factory() as db:
-                document = db.get(Document, document_id)
+                statement = select(Document).where(
+                    Document.document_id == document_id,
+                    Document.owner_id == owner_id,
+                )
+                document = db.scalar(statement)
 
                 if document is None:
                     return False
@@ -224,30 +255,20 @@ class DocumentStorageService:
                 original_path = self.storage_dir / stored_filename
 
                 quarantine_dir = self.storage_dir / ".trash"
-                quarantine_dir.mkdir(
-                    parents=True,
-                    exist_ok=True,
-                )
-
+                quarantine_dir.mkdir(parents=True, exist_ok=True)
                 quarantine_path = quarantine_dir / stored_filename
 
-                # Step 1: Move the physical file into quarantine.
                 if original_path.exists():
                     os.replace(original_path, quarantine_path)
                     file_moved = True
 
-                # Step 2: Delete metadata from PostgreSQL.
                 db.delete(document)
                 db.commit()
 
-            # Step 3: Permanently remove the quarantined file.
             if file_moved:
                 try:
                     quarantine_path.unlink(missing_ok=True)
-
                 except OSError:
-                    # Metadata is already deleted.
-                    # Keep the file in quarantine for later cleanup.
                     logger.exception(
                         "Document metadata deleted, but quarantined "
                         "file could not be removed: %s",
@@ -257,12 +278,10 @@ class DocumentStorageService:
             return True
 
         except Exception as error:
-            # Restore the physical file if deletion failed.
             if file_moved and quarantine_path and original_path:
                 try:
                     if quarantine_path.exists():
                         os.replace(quarantine_path, original_path)
-
                 except OSError:
                     logger.exception(
                         "Could not restore document file after "

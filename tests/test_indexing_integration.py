@@ -3,6 +3,9 @@ from app.services.indexing import DocumentIndexingService
 from app.services.vector_store import VectorStore
 
 
+TEST_OWNER_ID = "test-owner-123"
+
+
 def test_real_document_indexing_and_storage(tmp_path):
     # Create a real sample document.
     document_path = tmp_path / "sample.txt"
@@ -31,9 +34,10 @@ def test_real_document_indexing_and_storage(tmp_path):
         vector_store=vector_store
     )
 
-    # Index the actual document.
+    # Index the actual document with its owner ID.
     result = indexing_service.index_document(
-        str(document_path)
+        file_path=str(document_path),
+        owner_id=TEST_OWNER_ID,
     )
 
     # Verify indexing results.
@@ -42,6 +46,7 @@ def test_real_document_indexing_and_storage(tmp_path):
     assert result["status"] == "indexed"
     assert result["total_chunks"] > 0
     assert result["stored_chunks"] == result["total_chunks"]
+    assert result["owner_id"] == TEST_OWNER_ID
 
     # Verify persistent vector storage.
     assert vector_store.count() == result["total_chunks"]
@@ -55,12 +60,19 @@ def test_real_document_indexing_and_storage(tmp_path):
 
     search_results = vector_store.search(
         query_embedding=query_embedding,
+        owner_id=TEST_OWNER_ID,
         top_k=3,
     )
 
     assert len(search_results) > 0
     assert all(
         "text" in item and "metadata" in item
+        for item in search_results
+    )
+
+    # Verify that retrieved chunks belong to the expected owner.
+    assert all(
+        item["metadata"]["owner_id"] == TEST_OWNER_ID
         for item in search_results
     )
 

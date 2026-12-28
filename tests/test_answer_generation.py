@@ -6,6 +6,9 @@ import pytest
 from app.services.answer_generation import AnswerGenerationService
 
 
+TEST_OWNER_ID = "test-owner-123"
+
+
 @pytest.fixture
 def mock_search_service():
     return Mock()
@@ -66,7 +69,8 @@ def test_generate_answer_success(
     )
 
     result = answer_service.generate_answer(
-        "What was the company's revenue?"
+        question="What was the company's revenue?",
+        owner_id=TEST_OWNER_ID,
     )
 
     assert result["status"] == "success"
@@ -75,7 +79,12 @@ def test_generate_answer_success(
     assert result["sources"][0]["filename"] == "report.pdf"
     assert result["sources"][0]["page_number"] == 2
 
-    mock_search_service.search_documents.assert_called_once()
+    mock_search_service.search_documents.assert_called_once_with(
+        query="What was the company's revenue?",
+        owner_id=TEST_OWNER_ID,
+        top_k=3,
+    )
+
     mock_language_model.generate_response.assert_called_once()
 
 
@@ -87,7 +96,8 @@ def test_no_context_does_not_call_llm(
     mock_search_service.search_documents.return_value = []
 
     result = answer_service.generate_answer(
-        "What was the revenue?"
+        question="What was the revenue?",
+        owner_id=TEST_OWNER_ID,
     )
 
     assert result["status"] == "no_context"
@@ -101,7 +111,10 @@ def test_empty_question_raises_error(answer_service):
         ValueError,
         match="Question cannot be empty",
     ):
-        answer_service.generate_answer("   ")
+        answer_service.generate_answer(
+            question="   ",
+            owner_id=TEST_OWNER_ID,
+        )
 
 
 def test_invalid_question_type_raises_error(answer_service):
@@ -109,7 +122,10 @@ def test_invalid_question_type_raises_error(answer_service):
         TypeError,
         match="Question must be a string",
     ):
-        answer_service.generate_answer(123)
+        answer_service.generate_answer(
+            question=123,
+            owner_id=TEST_OWNER_ID,
+        )
 
 
 def test_llm_receives_low_temperature(
@@ -125,7 +141,10 @@ def test_llm_receives_low_temperature(
         "Revenue was 50 million rupees."
     )
 
-    answer_service.generate_answer("What was the revenue?")
+    answer_service.generate_answer(
+        question="What was the revenue?",
+        owner_id=TEST_OWNER_ID,
+    )
 
     assert (
         mock_language_model.generate_response.call_args.kwargs[
@@ -179,9 +198,53 @@ def test_invalid_citation_returns_safe_response(
     )
 
     result = answer_service.generate_answer(
-        "What was the company's revenue?"
+        question="What was the company's revenue?",
+        owner_id=TEST_OWNER_ID,
     )
 
     assert result["status"] == "citation_validation_failed"
     assert result["sources"]
     assert "verifiable source citations" in result["answer"]
+
+
+def test_document_id_is_forwarded_to_search(
+    answer_service,
+    mock_search_service,
+):
+    mock_search_service.search_documents.return_value = []
+
+    answer_service.generate_answer(
+        question="What was the revenue?",
+        owner_id=TEST_OWNER_ID,
+        document_id="doc-123",
+    )
+
+    mock_search_service.search_documents.assert_called_once_with(
+        query="What was the revenue?",
+        owner_id=TEST_OWNER_ID,
+        top_k=3,
+        document_id="doc-123",
+    )
+
+
+@pytest.mark.parametrize(
+    "owner_id",
+    [
+        "",
+        "   ",
+        None,
+        123,
+    ],
+)
+def test_invalid_owner_id_raises_error(
+    answer_service,
+    owner_id,
+):
+    with pytest.raises(
+        ValueError,
+        match="valid document owner is required",
+    ):
+        answer_service.generate_answer(
+            question="What was the revenue?",
+            owner_id=owner_id,
+        )

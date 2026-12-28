@@ -4,26 +4,18 @@ from logging.config import fileConfig
 from alembic import context
 
 from app.database import Base, engine
-from app.models import Document  # noqa: F401
+from app.models import Document, User  # noqa: F401
 
-
-# Alembic configuration
 config = context.config
 
-# Configure Python logging
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# SQLAlchemy metadata for migration autogeneration
 target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
-    """Run migrations without creating a database connection."""
-
-    database_url = engine.url.render_as_string(
-        hide_password=False
-    )
+    database_url = engine.url.render_as_string(hide_password=False)
 
     context.configure(
         url=database_url,
@@ -38,8 +30,6 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations using a live database connection."""
-
     with engine.connect() as connection:
         context.configure(
             connection=connection,

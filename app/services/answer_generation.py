@@ -1,3 +1,4 @@
+
 import re
 
 from app.services.search import semantic_search_service
@@ -43,12 +44,12 @@ class AnswerGenerationService:
                 source_details += f", Page: {page_number}"
 
             context_parts.append(
-                f"[Source {index}]\\n"
-                f"{source_details}\\n"
-                f"Content:\\n{chunk['text']}"
+                f"[Source {index}]\n"
+                f"{source_details}\n"
+                f"Content:\n{chunk['text']}"
             )
 
-        context = "\\n\\n".join(context_parts)
+        context = "\n\n".join(context_parts)
 
         return f"""
 You are DocuMind AI, an intelligent document research assistant.
@@ -152,14 +153,16 @@ ANSWER:
     def generate_answer(
         self,
         question: str,
+        owner_id: str,
         top_k: int = 3,
         document_id: str | None = None,
     ) -> dict:
         """
         Retrieve relevant chunks and generate a grounded answer.
 
-        If document_id is supplied, retrieval is restricted
-        to that document.
+        Every retrieval is restricted to the requesting user.
+        If document_id is supplied, retrieval is additionally
+        restricted to that document.
         """
 
         if not isinstance(question, str):
@@ -168,10 +171,13 @@ ANSWER:
         if not question.strip():
             raise ValueError("Question cannot be empty.")
 
-        # Step 1: Retrieve relevant document chunks.
-        # Keep the legacy call shape when no document ID is supplied.
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError("A valid document owner is required.")
+
+        # Step 1: Retrieve chunks belonging to this user only.
         search_arguments = {
             "query": question.strip(),
+            "owner_id": owner_id,
             "top_k": top_k,
         }
 

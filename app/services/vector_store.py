@@ -7,6 +7,9 @@ import chromadb
 class VectorStore:
     """
     Manage persistent document embeddings using ChromaDB.
+
+    Every stored chunk belongs to a user. Searches are always
+    scoped to an owner to prevent cross-user retrieval.
     """
 
     def __init__(
@@ -32,9 +35,21 @@ class VectorStore:
             },
         )
 
+    @staticmethod
+    def _validate_owner_id(owner_id: str) -> None:
+        """Validate the user ID used for ownership filtering."""
+
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError(
+                "A valid document owner is required."
+            )
+
     def add_chunks(self, chunks: list[dict]) -> int:
         """
         Store document chunks and their embeddings.
+
+        Every chunk must include an owner_id. The owner ID is
+        persisted as ChromaDB metadata for secure retrieval.
         """
 
         if not isinstance(chunks, list):
@@ -51,10 +66,13 @@ class VectorStore:
         for chunk in chunks:
 
             if not isinstance(chunk, dict):
-                raise TypeError("Every chunk must be a dictionary.")
+                raise TypeError(
+                    "Every chunk must be a dictionary."
+                )
 
             required_fields = [
                 "document_id",
+                "owner_id",
                 "filename",
                 "file_type",
                 "chunk_index",
@@ -69,10 +87,18 @@ class VectorStore:
                     )
 
             document_id = chunk["document_id"]
+            owner_id = chunk["owner_id"]
             chunk_index = chunk["chunk_index"]
 
-            if not isinstance(document_id, str) or not document_id.strip():
-                raise ValueError("Document ID must be a non-empty string.")
+            if (
+                not isinstance(document_id, str)
+                or not document_id.strip()
+            ):
+                raise ValueError(
+                    "Document ID must be a non-empty string."
+                )
+
+            self._validate_owner_id(owner_id)
 
             if (
                 not isinstance(chunk_index, int)
@@ -83,18 +109,40 @@ class VectorStore:
                     "Chunk index must be a non-negative integer."
                 )
 
-            if not isinstance(chunk["text"], str) or not chunk["text"].strip():
+            if (
+                not isinstance(chunk["text"], str)
+                or not chunk["text"].strip()
+            ):
                 raise ValueError("Chunk text cannot be empty.")
+
+            if (
+                not isinstance(chunk["filename"], str)
+                or not chunk["filename"].strip()
+            ):
+                raise ValueError(
+                    "Filename must be a non-empty string."
+                )
+
+            if (
+                not isinstance(chunk["file_type"], str)
+                or not chunk["file_type"].strip()
+            ):
+                raise ValueError(
+                    "File type must be a non-empty string."
+                )
 
             embedding = chunk["embedding"]
 
             if not isinstance(embedding, list) or not embedding:
-                raise ValueError("Embedding must be a non-empty list.")
+                raise ValueError(
+                    "Embedding must be a non-empty list."
+                )
 
             chunk_id = f"{document_id}_{chunk_index}"
 
             metadata = {
                 "document_id": document_id,
+                "owner_id": owner_id,
                 "filename": chunk["filename"],
                 "file_type": chunk["file_type"],
                 "chunk_index": chunk_index,
@@ -108,7 +156,7 @@ class VectorStore:
             embeddings.append(embedding)
             metadatas.append(metadata)
 
-        # Add or update records using stable IDs.
+        # Stable chunk IDs preserve existing upsert behaviour.
         self.collection.upsert(
             ids=ids,
             documents=documents,
@@ -121,26 +169,39 @@ class VectorStore:
     def search(
         self,
         query_embedding: list[float],
+        owner_id: str,
         top_k: int = 3,
         document_id: str | None = None,
     ) -> list[dict]:
         """
         Search stored chunks using an embedding vector.
 
-        When document_id is supplied, only chunks belonging
-        to that document are searched.
+        Every search is restricted to the supplied owner_id.
+
+        When document_id is supplied, results must match both
+        the owner and the requested document.
         """
 
-        if not isinstance(query_embedding, list) or not query_embedding:
-            raise ValueError("Query embedding cannot be empty.")
+        if (
+            not isinstance(query_embedding, list)
+            or not query_embedding
+        ):
+            raise ValueError(
+                "Query embedding cannot be empty."
+            )
 
-        if not isinstance(top_k, int) or isinstance(top_k, bool):
+        self._validate_owner_id(owner_id)
+
+        if (
+            not isinstance(top_k, int)
+            or isinstance(top_k, bool)
+        ):
             raise TypeError("top_k must be an integer.")
 
         if top_k <= 0:
-            raise ValueError("top_k must be greater than zero.")
-
-        where = None
+            raise ValueError(
+                "top_k must be greater than zero."
+            )
 
         if document_id is not None:
             if not isinstance(document_id, str):
@@ -153,13 +214,20 @@ class VectorStore:
                     "Document ID must be a non-empty string."
                 )
 
-            where = {"document_id": document_id}
+            # Both metadata conditions must match.
+            where = {
+                "$and": [
+                    {"owner_id": owner_id},
+                    {"document_id": document_id},
+                ]
+            }
+        else:
+            # Search only within the current user's documents.
+            where = {"owner_id": owner_id}
 
-        # Check whether the entire collection is empty.
         if self.collection.count() == 0:
             return []
 
-        # Apply document filtering directly in ChromaDB query.
         results = self.collection.query(
             query_embeddings=[query_embedding],
             n_results=top_k,
@@ -173,14 +241,19 @@ class VectorStore:
 
         matches = []
 
-        for index in range(len(results["ids"][0])):
+        result_ids = results.get("ids", [[]])[0]
+        result_documents = results.get("documents", [[]])[0]
+        result_metadatas = results.get("metadatas", [[]])[0]
+        result_distances = results.get("distances", [[]])[0]
 
-            distance = results["distances"][0][index]
+        for index in range(len(result_ids)):
+
+            distance = result_distances[index]
 
             matches.append({
-                "chunk_id": results["ids"][0][index],
-                "text": results["documents"][0][index],
-                "metadata": results["metadatas"][0][index],
+                "chunk_id": result_ids[index],
+                "text": result_documents[index],
+                "metadata": result_metadatas[index],
                 "similarity_score": 1.0 - distance,
             })
 
@@ -189,18 +262,24 @@ class VectorStore:
     def delete_document(self, document_id: str) -> None:
         """
         Delete all chunks belonging to a document.
+
+        This is an internal document-level cleanup operation.
+        API ownership must be verified before calling it.
         """
 
-        if not isinstance(document_id, str) or not document_id.strip():
-            raise ValueError("Document ID must be a non-empty string.")
+        if (
+            not isinstance(document_id, str)
+            or not document_id.strip()
+        ):
+            raise ValueError(
+                "Document ID must be a non-empty string."
+            )
 
         self.collection.delete(
             where={"document_id": document_id}
         )
 
     def count(self) -> int:
-        """
-        Return total number of stored chunks.
-        """
+        """Return total number of stored chunks."""
 
         return self.collection.count()

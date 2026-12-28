@@ -10,6 +10,8 @@ class SemanticSearchService:
     """
     Search document chunks using hybrid semantic and
     keyword-based relevance ranking.
+
+    Every search is scoped to the requesting user's documents.
     """
 
     STOP_WORDS: ClassVar[set[str]] = {
@@ -54,6 +56,15 @@ class SemanticSearchService:
         self.min_similarity_score = min_similarity_score
 
     @staticmethod
+    def validate_owner_id(owner_id: str) -> None:
+        """Ensure every search has a valid authenticated owner ID."""
+
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError(
+                "A valid document owner is required for search."
+            )
+
+    @staticmethod
     def normalize_token(token: str) -> str:
         """
         Normalize common plural word forms.
@@ -78,9 +89,7 @@ class SemanticSearchService:
 
     @classmethod
     def tokenize(cls, text: str) -> set[str]:
-        """
-        Convert text into normalized meaningful tokens.
-        """
+        """Convert text into normalized meaningful tokens."""
 
         tokens = re.findall(r"[a-z0-9]+", text.lower())
 
@@ -117,18 +126,17 @@ class SemanticSearchService:
     def search_documents(
         self,
         query: str,
+        owner_id: str,
         top_k: int = 3,
         document_id: str | None = None,
     ) -> list[dict]:
         """
         Find relevant document chunks using hybrid retrieval.
 
-        A larger candidate set is retrieved from ChromaDB.
-        Results are then filtered and ranked using semantic
-        similarity and keyword relevance.
+        Retrieval is always restricted to owner_id.
 
         If document_id is supplied, retrieval is restricted
-        to that document.
+        to that document belonging to the specified owner.
         """
 
         if not isinstance(query, str):
@@ -136,6 +144,8 @@ class SemanticSearchService:
 
         if not query.strip():
             raise ValueError("Query cannot be empty.")
+
+        self.validate_owner_id(owner_id)
 
         if not isinstance(top_k, int) or isinstance(top_k, bool):
             raise TypeError("top_k must be an integer.")
@@ -161,16 +171,16 @@ class SemanticSearchService:
         normalized_query = query.strip()
 
         # Retrieve more candidates than the final requested count.
-        # This gives the hybrid ranking stage more opportunities
-        # to find relevant chunks.
         candidate_k = max(top_k * 10, 50)
 
         query_embedding = embedding_service.generate_embedding(
             normalized_query
         )
 
+        # ChromaDB applies ownership filtering before returning results.
         results = self.vector_store.search(
             query_embedding=query_embedding,
+            owner_id=owner_id,
             top_k=candidate_k,
             document_id=document_id,
         )
@@ -209,7 +219,6 @@ class SemanticSearchService:
             reverse=True,
         )
 
-        # Preserve the original result structure.
         return [
             result
             for _, result in ranked_results[:top_k]

@@ -1,3 +1,4 @@
+
 # Virtual environment
 .venv/
 
@@ -5,11 +6,17 @@
 __pycache__/
 *.py[cod]
 
-# Environment variables
+# Environment variables and secrets
 .env
+.env.*
+
+# Keep the example environment file
+!.env.example
 
 # Test artifacts
 .pytest_cache/
+.coverage
+htmlcov/
 
 # Uploaded documents
 uploads/
@@ -18,5 +25,17 @@ uploads/
 sample.*
 fake.*
 
-# ChromaDB persistent storage
+# ChromaDB persistent storage and backups
 chroma_data/
+chroma_data_backup_*/
+
+# Logs
+*.log
+
+# Temporary local diagnostic artifacts
+before-authentication.patch
+untracked-files.txt
+diagnose_chroma.py
+diagnose_retrieval.py
+test_answer_generation.py
+test_full_qa.py

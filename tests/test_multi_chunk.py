@@ -4,6 +4,9 @@ from app.services.search import SemanticSearchService
 from app.services.vector_store import VectorStore
 
 
+TEST_OWNER_ID = "test-owner-123"
+
+
 def create_long_report(path):
     """
     Create a document with multiple distinct sections
@@ -42,7 +45,6 @@ def create_long_report(path):
     document_sections = []
 
     for title, fact in sections:
-
         section_text = (
             f"\n\n{title}\n\n"
             f"{fact}\n\n"
@@ -58,7 +60,6 @@ def create_long_report(path):
 
 
 def setup_services(tmp_path):
-
     document_path = tmp_path / "large_company_report.txt"
 
     create_long_report(document_path)
@@ -77,7 +78,8 @@ def setup_services(tmp_path):
     )
 
     indexing_result = indexing_service.index_document(
-        str(document_path)
+        file_path=str(document_path),
+        owner_id=TEST_OWNER_ID,
     )
 
     return (
@@ -88,7 +90,6 @@ def setup_services(tmp_path):
 
 
 def test_long_document_creates_multiple_chunks(tmp_path):
-
     indexing_result, vector_store, _ = setup_services(
         tmp_path
     )
@@ -97,7 +98,7 @@ def test_long_document_creates_multiple_chunks(tmp_path):
     print(indexing_result)
 
     assert indexing_result["status"] == "indexed"
-
+    assert indexing_result["owner_id"] == TEST_OWNER_ID
     assert indexing_result["total_chunks"] >= 4
 
     assert (
@@ -109,7 +110,6 @@ def test_long_document_creates_multiple_chunks(tmp_path):
 
 
 def test_retrieves_information_from_different_sections(tmp_path):
-
     _, _, search_service = setup_services(tmp_path)
 
     questions = [
@@ -132,9 +132,9 @@ def test_retrieves_information_from_different_sections(tmp_path):
     ]
 
     for question, expected_text in questions:
-
         results = search_service.search_documents(
             query=question,
+            owner_id=TEST_OWNER_ID,
             top_k=5,
         )
 
@@ -155,20 +155,19 @@ def test_retrieves_information_from_different_sections(tmp_path):
 
 
 def test_multi_chunk_results_preserve_metadata(tmp_path):
-
     indexing_result, _, search_service = setup_services(
         tmp_path
     )
 
     results = search_service.search_documents(
         query="Tell me about company employees",
+        owner_id=TEST_OWNER_ID,
         top_k=3,
     )
 
     assert len(results) > 0
 
     for result in results:
-
         metadata = result["metadata"]
 
         assert metadata["filename"] == (
@@ -179,17 +178,17 @@ def test_multi_chunk_results_preserve_metadata(tmp_path):
             indexing_result["document_id"]
         )
 
+        assert metadata["owner_id"] == TEST_OWNER_ID
         assert isinstance(metadata["chunk_index"], int)
-
         assert isinstance(result["similarity_score"], float)
 
 
 def test_top_k_limits_multi_chunk_results(tmp_path):
-
     _, _, search_service = setup_services(tmp_path)
 
     results = search_service.search_documents(
         query="Tell me about company operations",
+        owner_id=TEST_OWNER_ID,
         top_k=2,
     )
 

@@ -18,37 +18,36 @@ def index_document_task(self, document_id: str) -> dict:
     Index a previously uploaded document in the background.
 
     Workflow:
-    1. Retrieve document metadata from PostgreSQL.
+    1. Retrieve document metadata and ownership from PostgreSQL.
     2. Update status to indexing.
-    3. Extract, chunk, embed and store document vectors.
+    3. Extract, chunk, embed and store owned document vectors.
     4. Update status to indexed.
 
     If indexing fails:
     - Remove any partially stored vectors.
     - Mark the document as failed.
-    - Preserve the original document and metadata for investigation.
+    - Preserve the original document and metadata.
     """
-
     logger.info(
         "Starting background indexing for document %s",
         document_id,
     )
 
-    # Step 1: Retrieve document metadata.
-    document = document_storage_service.get_document(document_id)
+    # Internal worker retrieval does not require a user access token.
+    document = document_storage_service.get_document_internal(
+        document_id
+    )
 
     if document is None:
         logger.warning(
             "Document %s no longer exists. Skipping indexing.",
             document_id,
         )
-
         return {
             "document_id": document_id,
             "status": "not_found",
         }
 
-    # Avoid unnecessarily indexing an already completed document.
     if document["status"] == "indexed":
         return {
             "document_id": document_id,
@@ -57,7 +56,13 @@ def index_document_task(self, document_id: str) -> dict:
         }
 
     try:
-        # Step 2: Mark document as processing.
+        owner_id = document.get("owner_id")
+
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError(
+                "Document has no valid owner. Indexing was rejected."
+            )
+
         updated = document_storage_service.update_document_status(
             document_id,
             "indexing",
@@ -69,22 +74,21 @@ def index_document_task(self, document_id: str) -> dict:
                 "status": "not_found",
             }
 
-        # Step 3: Run the existing RAG indexing pipeline.
         indexing_result = indexing_service.index_document(
             file_path=document["file_path"],
+            owner_id=owner_id,
             document_id=document_id,
         )
 
-        # Step 4: Mark document as successfully indexed.
         updated = document_storage_service.update_document_status(
             document_id,
             "indexed",
         )
 
         if not updated:
-            # The document may have been deleted while indexing.
-            indexing_service.vector_store.delete_document(document_id)
-
+            indexing_service.vector_store.delete_document(
+                document_id
+            )
             return {
                 "document_id": document_id,
                 "status": "not_found",
@@ -104,23 +108,21 @@ def index_document_task(self, document_id: str) -> dict:
             document_id,
         )
 
-        # Remove partially indexed vectors.
         try:
-            indexing_service.vector_store.delete_document(document_id)
-
+            indexing_service.vector_store.delete_document(
+                document_id
+            )
         except Exception:
             logger.exception(
                 "Could not clean up vectors for document %s",
                 document_id,
             )
 
-        # Preserve the document and mark it as failed.
         try:
             document_storage_service.update_document_status(
                 document_id,
                 "failed",
             )
-
         except Exception:
             logger.exception(
                 "Could not update failed status for document %s",

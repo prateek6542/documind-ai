@@ -1,13 +1,16 @@
 
 import logging
+import zipfile
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
-import zipfile
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
+from app.models import User
+from app.routers.auth import router as auth_router
+from app.services.auth import get_current_user
 from app.services.document_processor import DocumentProcessingError
 from app.services.document_storage import document_storage_service
 from app.services.answer_generation import answer_generation_service
@@ -24,6 +27,8 @@ app = FastAPI(
     version="0.1.0",
 )
 
+app.include_router(auth_router)
+
 
 # Temporary upload directory.
 # Permanent documents are stored separately in uploads/.
@@ -36,7 +41,6 @@ MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
-
 class AskDocumentRequest(BaseModel):
     """Request body for asking a question about one document."""
 
@@ -45,6 +49,7 @@ class AskDocumentRequest(BaseModel):
         max_length=2000,
         description="Question to answer using the selected document.",
     )
+
     top_k: int = Field(
         default=3,
         ge=1,
@@ -66,7 +71,6 @@ def validate_file_content(file_path: Path, extension: str):
             )
 
     elif extension == ".docx":
-
         if not zipfile.is_zipfile(file_path):
             raise DocumentProcessingError(
                 "Invalid DOCX file. File is not a valid ZIP archive."
@@ -101,13 +105,16 @@ def validate_file_content(file_path: Path, extension: str):
             ) from error
 
 
-def cleanup_stored_document(document_id: str | None) -> None:
+def cleanup_stored_document(
+    document_id: str | None,
+    owner_id: str,
+) -> None:
     """
     Clean up document vectors, metadata and physical file
     when upload fails before background processing is queued.
 
-    Preserve the document record if vector cleanup fails,
-    so that the remaining data can be investigated.
+    The owner filter ensures cleanup cannot delete another
+    user's document.
     """
 
     if document_id is None:
@@ -136,7 +143,10 @@ def cleanup_stored_document(document_id: str | None) -> None:
         return
 
     try:
-        document_storage_service.delete_document(document_id)
+        document_storage_service.delete_document(
+            document_id=document_id,
+            owner_id=owner_id,
+        )
 
     except Exception:
         logger.exception(
@@ -189,10 +199,14 @@ def health_check():
 
 
 @app.get("/documents")
-def list_documents():
-    """Return metadata for all uploaded documents."""
+def list_documents(
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    """Return only documents belonging to the authenticated user."""
 
-    documents = document_storage_service.list_documents()
+    documents = document_storage_service.list_documents(
+        owner_id=current_user.user_id,
+    )
 
     return {
         "total_documents": len(documents),
@@ -204,11 +218,15 @@ def list_documents():
 
 
 @app.get("/documents/{document_id}")
-def get_document(document_id: str):
-    """Return metadata for one document."""
+def get_document(
+    document_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    """Return metadata only if the document belongs to the user."""
 
     document = document_storage_service.get_document(
-        document_id
+        document_id=document_id,
+        owner_id=current_user.user_id,
     )
 
     if document is None:
@@ -224,13 +242,18 @@ def get_document(document_id: str):
 def ask_document(
     document_id: str,
     request: AskDocumentRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
 ):
     """
-    Answer a question using only the selected indexed document.
+    Answer a question using only the selected document,
+    provided that the document belongs to the authenticated user.
     """
 
-    # Step 1: Verify that the requested document exists.
-    document = document_storage_service.get_document(document_id)
+    # Step 1: Verify document ownership.
+    document = document_storage_service.get_document(
+        document_id=document_id,
+        owner_id=current_user.user_id,
+    )
 
     if document is None:
         raise HTTPException(
@@ -255,10 +278,12 @@ def ask_document(
             detail="Question cannot be empty.",
         )
 
-    # Step 3: Retrieve and generate an answer restricted to this document.
+    # Step 3: Retrieve and generate an answer restricted to this user
+    # and the selected document.
     try:
         result = answer_generation_service.generate_answer(
             question=request.question.strip(),
+            owner_id=current_user.user_id,
             top_k=request.top_k,
             document_id=document_id,
         )
@@ -278,10 +303,21 @@ def ask_document(
 
 
 @app.delete("/documents/{document_id}")
-def delete_document(document_id: str):
-    """Delete a document, its vectors, metadata and physical file."""
+def delete_document(
+    document_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    """
+    Delete a document, its vectors, metadata and physical file.
 
-    document = document_storage_service.get_document(document_id)
+    Ownership is checked before any vector or file deletion.
+    """
+
+    # Step 1: Verify ownership before touching ChromaDB.
+    document = document_storage_service.get_document(
+        document_id=document_id,
+        owner_id=current_user.user_id,
+    )
 
     if document is None:
         raise HTTPException(
@@ -289,7 +325,7 @@ def delete_document(document_id: str):
             detail="Document not found.",
         )
 
-    # Step 1: Delete vectors from ChromaDB.
+    # Step 2: Delete vectors from ChromaDB.
     try:
         indexing_service.vector_store.delete_document(document_id)
 
@@ -304,9 +340,12 @@ def delete_document(document_id: str):
             detail="Could not delete document vectors.",
         ) from error
 
-    # Step 2: Delete metadata and physical file.
+    # Step 3: Delete metadata and physical file.
     try:
-        deleted = document_storage_service.delete_document(document_id)
+        deleted = document_storage_service.delete_document(
+            document_id=document_id,
+            owner_id=current_user.user_id,
+        )
 
         if not deleted:
             raise HTTPException(
@@ -355,10 +394,12 @@ def delete_document(document_id: str):
 @app.post("/documents/upload", status_code=202)
 async def upload_document(
     file: Annotated[UploadFile, File(...)],
+    current_user: Annotated[User, Depends(get_current_user)],
 ):
     """
     Upload a document and queue its indexing in the background.
 
+    The document is associated with the authenticated user.
     The API returns immediately after successfully submitting
     the indexing task to Celery.
     """
@@ -416,16 +457,20 @@ async def upload_document(
         # Step 2: Validate the uploaded file.
         validate_file_content(temporary_path, extension)
 
-        # Step 3: Save the document permanently.
+        # Step 3: Save permanently and assign ownership.
         stored_document = document_storage_service.save_document(
-            source_path=temporary_path,
+            source_path=str(temporary_path),
             original_filename=file.filename,
+            owner_id=current_user.user_id,
         )
 
         saved_document_id = stored_document["document_id"]
 
     except DocumentProcessingError as error:
-        cleanup_stored_document(saved_document_id)
+        cleanup_stored_document(
+            saved_document_id,
+            current_user.user_id,
+        )
 
         raise HTTPException(
             status_code=422,
@@ -433,11 +478,17 @@ async def upload_document(
         ) from error
 
     except HTTPException:
-        cleanup_stored_document(saved_document_id)
+        cleanup_stored_document(
+            saved_document_id,
+            current_user.user_id,
+        )
         raise
 
     except Exception as error:
-        cleanup_stored_document(saved_document_id)
+        cleanup_stored_document(
+            saved_document_id,
+            current_user.user_id,
+        )
 
         logger.exception("Document upload failed.")
 
