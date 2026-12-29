@@ -1,4 +1,8 @@
 
+from uuid import uuid4
+
+import pytest
+
 from app.services.indexing import DocumentIndexingService
 from app.services.search import SemanticSearchService
 from app.services.vector_store import VectorStore
@@ -7,9 +11,22 @@ from app.services.vector_store import VectorStore
 TEST_OWNER_ID = "test-owner-123"
 
 
-def test_real_semantic_search(tmp_path):
+@pytest.fixture
+def vector_store():
+    collection_name = f"search_test_{uuid4().hex}"
 
-    # Step 1: Create a sample document.
+    store = VectorStore(
+        host="127.0.0.1",
+        port=8001,
+        collection_name=collection_name,
+    )
+
+    yield store
+
+    store.client.delete_collection(collection_name)
+
+
+def test_real_semantic_search(tmp_path, vector_store):
     document_path = tmp_path / "company_report.txt"
 
     document_path.write_text(
@@ -34,13 +51,6 @@ def test_real_semantic_search(tmp_path):
         encoding="utf-8",
     )
 
-    # Step 2: Create an isolated vector database.
-    vector_store = VectorStore(
-        database_path=str(tmp_path / "search_chroma"),
-        collection_name="search_integration",
-    )
-
-    # Step 3: Create indexing and search services.
     indexing_service = DocumentIndexingService(
         vector_store=vector_store
     )
@@ -49,7 +59,6 @@ def test_real_semantic_search(tmp_path):
         vector_store=vector_store
     )
 
-    # Step 4: Index the document with its owner ID.
     indexing_result = indexing_service.index_document(
         file_path=str(document_path),
         owner_id=TEST_OWNER_ID,
@@ -59,14 +68,12 @@ def test_real_semantic_search(tmp_path):
     assert indexing_result["owner_id"] == TEST_OWNER_ID
     assert indexing_result["stored_chunks"] > 0
 
-    # Step 5: Ask a natural-language question.
     results = search_service.search_documents(
         query="How much money did the company earn in revenue?",
         owner_id=TEST_OWNER_ID,
         top_k=3,
     )
 
-    # Step 6: Verify that relevant information is retrieved.
     assert len(results) > 0
 
     assert any(
@@ -74,7 +81,6 @@ def test_real_semantic_search(tmp_path):
         for result in results
     )
 
-    # Step 7: Verify document metadata.
     best_result = results[0]
 
     assert best_result["metadata"]["filename"] == (
@@ -89,8 +95,7 @@ def test_real_semantic_search(tmp_path):
     assert isinstance(best_result["similarity_score"], float)
 
 
-def test_search_different_topics(tmp_path):
-
+def test_search_different_topics(tmp_path, vector_store):
     document_path = tmp_path / "business_report.txt"
 
     document_path.write_text(
@@ -108,11 +113,6 @@ def test_search_different_topics(tmp_path):
         encoding="utf-8",
     )
 
-    vector_store = VectorStore(
-        database_path=str(tmp_path / "topic_chroma"),
-        collection_name="topic_integration",
-    )
-
     indexing_service = DocumentIndexingService(
         vector_store=vector_store
     )
@@ -128,7 +128,6 @@ def test_search_different_topics(tmp_path):
 
     assert indexing_result["status"] == "indexed"
 
-    # Search for technology-related information.
     results = search_service.search_documents(
         query="Which technology is used for automation?",
         owner_id=TEST_OWNER_ID,

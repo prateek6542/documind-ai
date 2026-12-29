@@ -22,15 +22,11 @@ class SemanticSearchService:
         "please", "the", "their", "them", "there", "these",
         "they", "this", "those", "to", "was", "we", "were",
         "what", "when", "where", "which", "who", "why",
-        "with", "would", "you", "your",
+        "with", "would", "you", "your", "many",
     }
 
-    # Keep the semantic threshold as a safety check.
-    # Strong keyword matches can also qualify a result.
     KEYWORD_MATCH_THRESHOLD = 0.40
 
-    # Combined score:
-    # 65% semantic similarity + 35% keyword relevance.
     SEMANTIC_WEIGHT = 0.65
     KEYWORD_WEIGHT = 0.35
 
@@ -67,16 +63,23 @@ class SemanticSearchService:
     @staticmethod
     def normalize_token(token: str) -> str:
         """
-        Normalize common plural word forms.
+        Normalize common plural and past-tense word forms.
 
         Examples:
             visits -> visit
             visitors -> visitor
+            recorded -> record
             policies -> policy
         """
 
         if len(token) > 4 and token.endswith("ies"):
             return token[:-3] + "y"
+
+        if (
+            len(token) > 5
+            and token.endswith("ed")
+        ):
+            return token[:-2]
 
         if (
             len(token) > 4
@@ -164,20 +167,19 @@ class SemanticSearchService:
                     "Document ID must be a non-empty string."
                 )
 
-        # Avoid unnecessary embedding generation for an empty database.
         if self.vector_store.count() == 0:
             return []
 
         normalized_query = query.strip()
 
-        # Retrieve more candidates than the final requested count.
-        candidate_k = max(top_k * 10, 50)
-
         query_embedding = embedding_service.generate_embedding(
             normalized_query
         )
 
-        # ChromaDB applies ownership filtering before returning results.
+        # Exact vector search evaluates every chunk matching
+        # the owner/document filters before returning candidates.
+        candidate_k = max(top_k * 10, 50)
+
         results = self.vector_store.search(
             query_embedding=query_embedding,
             owner_id=owner_id,
@@ -195,9 +197,6 @@ class SemanticSearchService:
                 result["text"],
             )
 
-            # Keep results that have either:
-            # 1. Sufficient semantic similarity, or
-            # 2. A strong keyword match.
             if (
                 similarity_score < self.min_similarity_score
                 and keyword_score < self.KEYWORD_MATCH_THRESHOLD
@@ -213,7 +212,6 @@ class SemanticSearchService:
                 (combined_score, result)
             )
 
-        # Highest combined relevance score first.
         ranked_results.sort(
             key=lambda item: item[0],
             reverse=True,

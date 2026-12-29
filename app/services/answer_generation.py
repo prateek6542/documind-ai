@@ -11,6 +11,10 @@ class AnswerGenerationService:
     and validate source citations.
     """
 
+    # Minimum shared text required to consider two neighbouring
+    # chunks redundant.
+    MIN_BOUNDARY_OVERLAP = 120
+
     def __init__(
         self,
         search_service=None,
@@ -20,6 +24,149 @@ class AnswerGenerationService:
             search_service or semantic_search_service
         )
         self.language_model = language_model or llm_service
+
+    @staticmethod
+    def normalize_chunk_text(text: str) -> str:
+        """Normalize whitespace for reliable overlap comparison."""
+
+        return " ".join(text.split())
+
+    @classmethod
+    def has_boundary_overlap(
+        cls,
+        first_text: str,
+        second_text: str,
+    ) -> bool:
+        """
+        Detect substantial shared text at chunk boundaries.
+
+        Adjacent chunks created by the chunking service retain
+        overlapping characters. This method detects that overlap
+        without treating all passages from the same page as duplicates.
+        """
+
+        first = cls.normalize_chunk_text(first_text)
+        second = cls.normalize_chunk_text(second_text)
+
+        if not first or not second:
+            return False
+
+        maximum_overlap = min(
+            len(first),
+            len(second),
+        )
+
+        minimum_required = max(
+            cls.MIN_BOUNDARY_OVERLAP,
+            int(min(len(first), len(second)) * 0.12),
+        )
+
+        if maximum_overlap < minimum_required:
+            return False
+
+        # Check whether the end of one chunk overlaps with
+        # the beginning of the other.
+        for overlap_length in range(
+            maximum_overlap,
+            minimum_required - 1,
+            -1,
+        ):
+            if (
+                first[-overlap_length:]
+                == second[:overlap_length]
+            ):
+                return True
+
+            if (
+                second[-overlap_length:]
+                == first[:overlap_length]
+            ):
+                return True
+
+        return False
+
+    @classmethod
+    def are_redundant_chunks(
+        cls,
+        first_chunk: dict,
+        second_chunk: dict,
+    ) -> bool:
+        """
+        Determine whether two chunks are overlapping passages
+        from the same document and page.
+        """
+
+        first_metadata = first_chunk.get("metadata", {})
+        second_metadata = second_chunk.get("metadata", {})
+
+        # Never compare passages from different documents.
+        if (
+            first_metadata.get("document_id")
+            != second_metadata.get("document_id")
+        ):
+            return False
+
+        # Only compare passages belonging to the same page.
+        if (
+            first_metadata.get("page_number")
+            != second_metadata.get("page_number")
+        ):
+            return False
+
+        first_index = first_metadata.get("chunk_index")
+        second_index = second_metadata.get("chunk_index")
+
+        # The chunking service assigns sequential indexes.
+        # Only neighbouring chunks should be considered here.
+        if (
+            not isinstance(first_index, int)
+            or isinstance(first_index, bool)
+            or not isinstance(second_index, int)
+            or isinstance(second_index, bool)
+        ):
+            return False
+
+        if abs(first_index - second_index) != 1:
+            return False
+
+        return cls.has_boundary_overlap(
+            first_chunk.get("text", ""),
+            second_chunk.get("text", ""),
+        )
+
+    @classmethod
+    def filter_redundant_chunks(
+        cls,
+        retrieved_chunks: list[dict],
+        top_k: int,
+    ) -> list[dict]:
+        """
+        Keep the highest-ranked passage and remove substantially
+        overlapping neighbouring passages.
+
+        The incoming search results are already ranked by relevance.
+        """
+
+        selected_chunks = []
+
+        for candidate in retrieved_chunks:
+            is_redundant = any(
+                cls.are_redundant_chunks(
+                    candidate,
+                    selected,
+                )
+                for selected in selected_chunks
+            )
+
+            if is_redundant:
+                continue
+
+            selected_chunks.append(candidate)
+
+            if len(selected_chunks) >= top_k:
+                break
+
+        return selected_chunks
 
     def build_prompt(
         self,
@@ -174,6 +321,15 @@ ANSWER:
         if not isinstance(owner_id, str) or not owner_id.strip():
             raise ValueError("A valid document owner is required.")
 
+        if (
+            not isinstance(top_k, int)
+            or isinstance(top_k, bool)
+        ):
+            raise TypeError("top_k must be an integer.")
+
+        if top_k <= 0:
+            raise ValueError("top_k must be greater than zero.")
+
         # Step 1: Retrieve chunks belonging to this user only.
         search_arguments = {
             "query": question.strip(),
@@ -200,19 +356,28 @@ ANSWER:
                 "status": "no_context",
             }
 
-        # Step 3: Construct the grounded prompt.
+        # Step 3: Remove substantially overlapping neighbouring
+        # passages while preserving relevance order.
+        retrieved_chunks = self.filter_redundant_chunks(
+            retrieved_chunks=retrieved_chunks,
+            top_k=top_k,
+        )
+
+        # Step 4: Construct the grounded prompt using the
+        # filtered passages. Source numbers are regenerated here.
         prompt = self.build_prompt(
             question=question.strip(),
             retrieved_chunks=retrieved_chunks,
         )
 
-        # Step 4: Generate the answer.
+        # Step 5: Generate the answer.
         answer = self.language_model.generate_response(
             prompt=prompt,
             temperature=0.1,
         )
 
-        # Step 5: Prepare source references.
+        # Step 6: Prepare source references using the same
+        # filtered ordering used in the prompt.
         sources = []
 
         for index, chunk in enumerate(retrieved_chunks, start=1):
@@ -229,7 +394,7 @@ ANSWER:
                 "text": chunk.get("text"),
             })
 
-        # Step 6: Accept legitimate insufficient-context refusals.
+        # Step 7: Accept legitimate insufficient-context refusals.
         if self.is_insufficient_context(answer):
             return {
                 "question": question,
@@ -238,7 +403,7 @@ ANSWER:
                 "status": "insufficient_context",
             }
 
-        # Step 7: Validate citations in factual answers.
+        # Step 8: Validate citations in factual answers.
         if not self.validate_citations(
             answer,
             len(sources),
@@ -254,7 +419,7 @@ ANSWER:
                 "status": "citation_validation_failed",
             }
 
-        # Step 8: Return the validated answer.
+        # Step 9: Return the validated answer.
         return {
             "question": question,
             "answer": answer,

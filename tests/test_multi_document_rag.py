@@ -1,4 +1,8 @@
 
+from uuid import uuid4
+
+import pytest
+
 from app.services.indexing import DocumentIndexingService
 from app.services.search import SemanticSearchService
 from app.services.answer_generation import AnswerGenerationService
@@ -8,9 +12,22 @@ from app.services.vector_store import VectorStore
 TEST_OWNER_ID = "test-owner-123"
 
 
-def test_search_across_multiple_documents(tmp_path):
+@pytest.fixture
+def vector_store():
+    collection_name = f"multi_document_test_{uuid4().hex}"
 
-    # Create two independent documents.
+    store = VectorStore(
+        host="127.0.0.1",
+        port=8001,
+        collection_name=collection_name,
+    )
+
+    yield store
+
+    store.client.delete_collection(collection_name)
+
+
+def test_search_across_multiple_documents(tmp_path, vector_store):
     finance_path = tmp_path / "finance_report.txt"
     employee_path = tmp_path / "employee_report.txt"
 
@@ -40,13 +57,6 @@ def test_search_across_multiple_documents(tmp_path):
         encoding="utf-8",
     )
 
-    # Create one shared vector database.
-    vector_store = VectorStore(
-        database_path=str(tmp_path / "multi_document_chroma"),
-        collection_name="multi_document_test",
-    )
-
-    # Initialize services.
     indexing_service = DocumentIndexingService(
         vector_store=vector_store
     )
@@ -59,7 +69,6 @@ def test_search_across_multiple_documents(tmp_path):
         search_service=search_service
     )
 
-    # Index both documents under the same owner.
     finance_result = indexing_service.index_document(
         file_path=str(finance_path),
         owner_id=TEST_OWNER_ID,
@@ -81,7 +90,6 @@ def test_search_across_multiple_documents(tmp_path):
         + employee_result["stored_chunks"]
     )
 
-    # Search specifically for employee information.
     results = search_service.search_documents(
         query="How many full-time employees worked at the company?",
         owner_id=TEST_OWNER_ID,
@@ -96,7 +104,6 @@ def test_search_across_multiple_documents(tmp_path):
         for result in results
     )
 
-    # Generate a grounded answer.
     answer = answer_service.generate_answer(
         question="How many full-time employees did the company have in 2025?",
         owner_id=TEST_OWNER_ID,

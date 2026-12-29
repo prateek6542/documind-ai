@@ -1,10 +1,29 @@
 
+from uuid import uuid4
+
+import pytest
+
 from app.services.indexing import DocumentIndexingService
 from app.services.search import SemanticSearchService
 from app.services.vector_store import VectorStore
 
 
 TEST_OWNER_ID = "test-owner-123"
+
+
+@pytest.fixture
+def vector_store():
+    collection_name = f"multi_chunk_test_{uuid4().hex}"
+
+    store = VectorStore(
+        host="127.0.0.1",
+        port=8001,
+        collection_name=collection_name,
+    )
+
+    yield store
+
+    store.client.delete_collection(collection_name)
 
 
 def create_long_report(path):
@@ -59,15 +78,10 @@ def create_long_report(path):
     )
 
 
-def setup_services(tmp_path):
+def setup_services(tmp_path, vector_store):
     document_path = tmp_path / "large_company_report.txt"
 
     create_long_report(document_path)
-
-    vector_store = VectorStore(
-        database_path=str(tmp_path / "multi_chunk_chroma"),
-        collection_name="multi_chunk_test",
-    )
 
     indexing_service = DocumentIndexingService(
         vector_store=vector_store
@@ -89,9 +103,13 @@ def setup_services(tmp_path):
     )
 
 
-def test_long_document_creates_multiple_chunks(tmp_path):
+def test_long_document_creates_multiple_chunks(
+    tmp_path,
+    vector_store,
+):
     indexing_result, vector_store, _ = setup_services(
-        tmp_path
+        tmp_path,
+        vector_store,
     )
 
     print("\nIndexing result:")
@@ -109,8 +127,14 @@ def test_long_document_creates_multiple_chunks(tmp_path):
     assert vector_store.count() >= 4
 
 
-def test_retrieves_information_from_different_sections(tmp_path):
-    _, _, search_service = setup_services(tmp_path)
+def test_retrieves_information_from_different_sections(
+    tmp_path,
+    vector_store,
+):
+    _, _, search_service = setup_services(
+        tmp_path,
+        vector_store,
+    )
 
     questions = [
         (
@@ -154,9 +178,13 @@ def test_retrieves_information_from_different_sections(tmp_path):
         ), f"Expected information not retrieved: {expected_text}"
 
 
-def test_multi_chunk_results_preserve_metadata(tmp_path):
+def test_multi_chunk_results_preserve_metadata(
+    tmp_path,
+    vector_store,
+):
     indexing_result, _, search_service = setup_services(
-        tmp_path
+        tmp_path,
+        vector_store,
     )
 
     results = search_service.search_documents(
@@ -183,8 +211,14 @@ def test_multi_chunk_results_preserve_metadata(tmp_path):
         assert isinstance(result["similarity_score"], float)
 
 
-def test_top_k_limits_multi_chunk_results(tmp_path):
-    _, _, search_service = setup_services(tmp_path)
+def test_top_k_limits_multi_chunk_results(
+    tmp_path,
+    vector_store,
+):
+    _, _, search_service = setup_services(
+        tmp_path,
+        vector_store,
+    )
 
     results = search_service.search_documents(
         query="Tell me about company operations",

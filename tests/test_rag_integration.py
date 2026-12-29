@@ -1,4 +1,8 @@
 
+from uuid import uuid4
+
+import pytest
+
 from app.services.indexing import DocumentIndexingService
 from app.services.search import SemanticSearchService
 from app.services.answer_generation import AnswerGenerationService
@@ -8,9 +12,22 @@ from app.services.vector_store import VectorStore
 TEST_OWNER_ID = "test-owner-123"
 
 
-def test_real_rag_question_answering(tmp_path):
+@pytest.fixture
+def vector_store():
+    collection_name = f"rag_test_{uuid4().hex}"
 
-    # Step 1: Create a sample company report.
+    store = VectorStore(
+        host="127.0.0.1",
+        port=8001,
+        collection_name=collection_name,
+    )
+
+    yield store
+
+    store.client.delete_collection(collection_name)
+
+
+def test_real_rag_question_answering(tmp_path, vector_store):
     document_path = tmp_path / "company_report.txt"
 
     document_path.write_text(
@@ -36,13 +53,6 @@ def test_real_rag_question_answering(tmp_path):
         encoding="utf-8",
     )
 
-    # Step 2: Create an isolated ChromaDB database.
-    vector_store = VectorStore(
-        database_path=str(tmp_path / "rag_chroma"),
-        collection_name="rag_integration",
-    )
-
-    # Step 3: Initialize services.
     indexing_service = DocumentIndexingService(
         vector_store=vector_store
     )
@@ -55,7 +65,6 @@ def test_real_rag_question_answering(tmp_path):
         search_service=search_service
     )
 
-    # Step 4: Index the document with its owner ID.
     indexing_result = indexing_service.index_document(
         file_path=str(document_path),
         owner_id=TEST_OWNER_ID,
@@ -65,14 +74,12 @@ def test_real_rag_question_answering(tmp_path):
     assert indexing_result["owner_id"] == TEST_OWNER_ID
     assert indexing_result["stored_chunks"] > 0
 
-    # Step 5: Ask a question whose answer exists.
     result = answer_service.generate_answer(
         question="How much revenue did the company generate in 2025?",
         owner_id=TEST_OWNER_ID,
         top_k=3,
     )
 
-    # Step 6: Verify answer generation.
     print("\nGenerated Answer:")
     print(result["answer"])
 
@@ -83,7 +90,6 @@ def test_real_rag_question_answering(tmp_path):
     assert result["status"] == "success"
     assert len(result["answer"]) > 0
 
-    # Verify source attribution.
     assert len(result["sources"]) > 0
 
     assert any(
@@ -94,9 +100,7 @@ def test_real_rag_question_answering(tmp_path):
     assert "[Source " in result["answer"]
 
 
-def test_rag_handles_missing_information(tmp_path):
-
-    # Step 1: Create a document without profit information.
+def test_rag_handles_missing_information(tmp_path, vector_store):
     document_path = tmp_path / "limited_report.txt"
 
     document_path.write_text(
@@ -111,13 +115,6 @@ def test_rag_handles_missing_information(tmp_path):
         encoding="utf-8",
     )
 
-    # Step 2: Create an isolated ChromaDB database.
-    vector_store = VectorStore(
-        database_path=str(tmp_path / "missing_chroma"),
-        collection_name="missing_information_test",
-    )
-
-    # Step 3: Initialize services.
     indexing_service = DocumentIndexingService(
         vector_store=vector_store
     )
@@ -130,7 +127,6 @@ def test_rag_handles_missing_information(tmp_path):
         search_service=search_service
     )
 
-    # Step 4: Index the document with its owner ID.
     indexing_result = indexing_service.index_document(
         file_path=str(document_path),
         owner_id=TEST_OWNER_ID,
@@ -139,7 +135,6 @@ def test_rag_handles_missing_information(tmp_path):
     assert indexing_result["status"] == "indexed"
     assert indexing_result["owner_id"] == TEST_OWNER_ID
 
-    # Step 5: Ask a question whose answer is missing.
     result = answer_service.generate_answer(
         question="What was the company's net profit in 2025?",
         owner_id=TEST_OWNER_ID,
@@ -150,7 +145,6 @@ def test_rag_handles_missing_information(tmp_path):
     print("Status:", result["status"])
     print("Answer:", result["answer"])
 
-    # Step 6: Verify safe handling of missing information.
     assert result["status"] == "insufficient_context"
 
     assert len(result["sources"]) > 0

@@ -39,3 +39,14 @@ diagnose_chroma.py
 diagnose_retrieval.py
 test_answer_generation.py
 test_full_qa.py
+
+# Temporary integration test artifacts
+create_docx_test.py
+create_oversized_test.py
+documind_oversized_test.txt
+documind_test_docx.docx
+documind_test_pdf.pdf
+documind_test_upload.txt
+empty_test.txt
+invalid_test.pdf
+unsupported_test.csv

@@ -1,4 +1,8 @@
 
+from uuid import uuid4
+
+import pytest
+
 from app.services.indexing import DocumentIndexingService
 from app.services.vector_store import VectorStore
 
@@ -6,8 +10,22 @@ from app.services.vector_store import VectorStore
 TEST_OWNER_ID = "test-owner-123"
 
 
-def test_real_document_indexing_and_storage(tmp_path):
-    # Create a real sample document.
+@pytest.fixture
+def vector_store():
+    collection_name = f"indexing_test_{uuid4().hex}"
+
+    store = VectorStore(
+        host="127.0.0.1",
+        port=8001,
+        collection_name=collection_name,
+    )
+
+    yield store
+
+    store.client.delete_collection(collection_name)
+
+
+def test_real_document_indexing_and_storage(tmp_path, vector_store):
     document_path = tmp_path / "sample.txt"
 
     document_path.write_text(
@@ -24,23 +42,15 @@ def test_real_document_indexing_and_storage(tmp_path):
         encoding="utf-8",
     )
 
-    # Use an isolated ChromaDB database.
-    vector_store = VectorStore(
-        database_path=str(tmp_path / "integration_chroma"),
-        collection_name="integration_test",
-    )
-
     indexing_service = DocumentIndexingService(
         vector_store=vector_store
     )
 
-    # Index the actual document with its owner ID.
     result = indexing_service.index_document(
         file_path=str(document_path),
         owner_id=TEST_OWNER_ID,
     )
 
-    # Verify indexing results.
     assert result["filename"] == "sample.txt"
     assert result["file_type"] == "txt"
     assert result["status"] == "indexed"
@@ -48,10 +58,8 @@ def test_real_document_indexing_and_storage(tmp_path):
     assert result["stored_chunks"] == result["total_chunks"]
     assert result["owner_id"] == TEST_OWNER_ID
 
-    # Verify persistent vector storage.
     assert vector_store.count() == result["total_chunks"]
 
-    # Search using a real generated query embedding.
     from app.services.embedding import embedding_service
 
     query_embedding = embedding_service.generate_embedding(
@@ -65,12 +73,12 @@ def test_real_document_indexing_and_storage(tmp_path):
     )
 
     assert len(search_results) > 0
+
     assert all(
         "text" in item and "metadata" in item
         for item in search_results
     )
 
-    # Verify that retrieved chunks belong to the expected owner.
     assert all(
         item["metadata"]["owner_id"] == TEST_OWNER_ID
         for item in search_results

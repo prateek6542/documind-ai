@@ -1,4 +1,8 @@
 
+from uuid import uuid4
+
+import pytest
+
 from app.services.indexing import DocumentIndexingService
 from app.services.search import SemanticSearchService
 from app.services.vector_store import VectorStore
@@ -7,9 +11,22 @@ from app.services.vector_store import VectorStore
 TEST_OWNER_ID = "test-owner-123"
 
 
-def test_retrieval_quality(tmp_path):
+@pytest.fixture
+def vector_store():
+    collection_name = f"retrieval_quality_{uuid4().hex}"
 
-    # Step 1: Create a sample company report.
+    store = VectorStore(
+        host="127.0.0.1",
+        port=8001,
+        collection_name=collection_name,
+    )
+
+    yield store
+
+    store.client.delete_collection(collection_name)
+
+
+def test_retrieval_quality(tmp_path, vector_store):
     document_path = tmp_path / "company_report.txt"
 
     document_path.write_text(
@@ -34,13 +51,6 @@ def test_retrieval_quality(tmp_path):
         encoding="utf-8",
     )
 
-    # Step 2: Create an isolated ChromaDB database.
-    vector_store = VectorStore(
-        database_path=str(tmp_path / "quality_chroma"),
-        collection_name="retrieval_quality",
-    )
-
-    # Step 3: Initialize services.
     indexing_service = DocumentIndexingService(
         vector_store=vector_store
     )
@@ -49,7 +59,6 @@ def test_retrieval_quality(tmp_path):
         vector_store=vector_store,
     )
 
-    # Step 4: Index the document with its owner ID.
     indexing_result = indexing_service.index_document(
         file_path=str(document_path),
         owner_id=TEST_OWNER_ID,
@@ -59,7 +68,6 @@ def test_retrieval_quality(tmp_path):
     assert indexing_result["owner_id"] == TEST_OWNER_ID
     assert indexing_result["stored_chunks"] > 0
 
-    # Step 5: Test relevant and irrelevant questions.
     queries = [
         "How much revenue did the company generate?",
         "What was the company's net profit?",
@@ -69,7 +77,6 @@ def test_retrieval_quality(tmp_path):
     ]
 
     for query in queries:
-
         results = search_service.search_documents(
             query=query,
             owner_id=TEST_OWNER_ID,
@@ -78,22 +85,16 @@ def test_retrieval_quality(tmp_path):
 
         print(f"\nQuestion: {query}")
 
-        # Step 6: Verify irrelevant questions are rejected.
         if query == "What is the CEO's home address?":
-
             assert results == []
 
-            print(
-                "Irrelevant results successfully rejected."
-            )
+            print("Irrelevant results successfully rejected.")
 
             continue
 
-        # Step 7: Verify relevant questions return results.
         assert len(results) > 0
 
         for result in results:
-
             print({
                 "text": result["text"],
                 "similarity_score": result["similarity_score"],

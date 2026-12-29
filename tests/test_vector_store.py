@@ -1,5 +1,6 @@
 
 import gc
+from uuid import uuid4
 
 import pytest
 
@@ -9,15 +10,32 @@ from app.services.vector_store import VectorStore
 TEST_OWNER_ID = "test-owner-123"
 OTHER_OWNER_ID = "other-owner-456"
 
+CHROMA_HOST = "127.0.0.1"
+CHROMA_PORT = 8001
+
 
 @pytest.fixture
-def vector_store(tmp_path):
-    database_path = tmp_path / "test_chroma"
+def vector_store():
+    """
+    Create an isolated collection on the centralized ChromaDB server.
 
-    return VectorStore(
-        database_path=str(database_path),
-        collection_name="test_documents",
+    Each test receives a unique collection to prevent interference
+    with other tests or application data.
+    """
+
+    collection_name = f"test_documents_{uuid4().hex}"
+
+    store = VectorStore(
+        host=CHROMA_HOST,
+        port=CHROMA_PORT,
+        collection_name=collection_name,
     )
+
+    yield store
+
+    # Remove the test collection after each test.
+    store.client.delete_collection(collection_name)
+    gc.collect()
 
 
 def sample_chunks():
@@ -178,10 +196,7 @@ def test_missing_embedding(vector_store):
         }
     ]
 
-    with pytest.raises(
-        ValueError,
-        match="embedding",
-    ):
+    with pytest.raises(ValueError, match="embedding"):
         vector_store.add_chunks(chunks)
 
 
@@ -197,10 +212,7 @@ def test_missing_owner_id(vector_store):
         }
     ]
 
-    with pytest.raises(
-        ValueError,
-        match="owner_id",
-    ):
+    with pytest.raises(ValueError, match="owner_id"):
         vector_store.add_chunks(chunks)
 
 
@@ -230,24 +242,22 @@ def test_upsert_updates_existing_chunk(vector_store):
     assert results[0]["text"] == "Updated revenue information."
 
 
-def test_persistence_after_reinitialization(tmp_path):
-    database_path = tmp_path / "persistent_chroma"
+def test_persistence_after_reinitialization(vector_store):
+    """
+    Verify that stored data remains accessible through a new
+    HTTP client connected to the same ChromaDB collection.
+    """
 
-    store = VectorStore(
-        database_path=str(database_path),
-        collection_name="persistent_test",
-    )
+    vector_store.add_chunks(sample_chunks())
 
-    store.add_chunks(sample_chunks())
+    assert vector_store.count() == 3
 
-    assert store.count() == 3
-
-    del store
-    gc.collect()
+    collection_name = vector_store.collection.name
 
     new_store = VectorStore(
-        database_path=str(database_path),
-        collection_name="persistent_test",
+        host=CHROMA_HOST,
+        port=CHROMA_PORT,
+        collection_name=collection_name,
     )
 
     assert new_store.count() == 3
@@ -318,9 +328,7 @@ def test_user_cannot_search_another_users_chunks(vector_store):
 def test_user_cannot_search_another_users_document_by_id(
     vector_store,
 ):
-    user_a_chunks = sample_chunks()
-
-    vector_store.add_chunks(user_a_chunks)
+    vector_store.add_chunks(sample_chunks())
 
     results = vector_store.search(
         query_embedding=[1.0, 0.0, 0.0],
@@ -349,10 +357,7 @@ def test_search_rejects_invalid_owner_id(
     vector_store,
     owner_id,
 ):
-    with pytest.raises(
-        ValueError,
-        match="owner",
-    ):
+    with pytest.raises(ValueError, match="owner"):
         vector_store.search(
             query_embedding=[1.0, 0.0, 0.0],
             owner_id=owner_id,
