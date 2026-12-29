@@ -1,4 +1,3 @@
-::: {align="center"}
 # DocuMind AI
 
 ### Intelligent Document Research Assistant
@@ -57,27 +56,6 @@ requested information.
     status, and supports deletion.
 -   **React interface:** Dashboard, upload feedback, document selection,
     and research workspace.
-
-## How it works
-
-``` mermaid
-flowchart TD
-    U[User] --> FE[React frontend]
-    FE --> API[FastAPI REST API]
-    API --> AUTH[JWT authentication]
-    API --> DB[(PostgreSQL)]
-    API --> Q[Background task queue]
-    Q --> CW[Celery worker]
-    CW --> EX[PDF / DOCX / TXT extraction]
-    EX --> CH[Text chunking]
-    CH --> EMB[Sentence Transformer embeddings]
-    EMB --> VS[(ChromaDB vector store)]
-    API --> RET[Hybrid retrieval]
-    VS --> RET
-    RET --> GEN[Answer generation with Ollama]
-    GEN --> API
-    API --> FE
-```
 
 ### Question-answering flow
 
@@ -369,6 +347,6 @@ behavior---not just a prompt connected to an LLM.
 
 ------------------------------------------------------------------------
 
-::: {align="center"}
+
 **Built as a hands-on project in backend engineering and applied AI.**
-:::
+
